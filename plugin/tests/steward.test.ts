@@ -143,6 +143,15 @@ test('Default mode preapproves reads and asks for both coordination actions.', a
   expect(options.allowedTools.sort()).toEqual(profiles[options.extraArgs.agent].tools.filter(name => !permissions.ask.includes(name)).sort());
 });
 
+test('An OpenCode steward is told the board tools by the names its tool bridge exposes.', async () => {
+  const launch = await openSteward({ ...request, provider: 'opencode' }, board);
+  const instructions = launch?.appendSystemPrompt?.join('\n') ?? '';
+  expect(instructions).toContain('call paseo_pm_briefing');
+  expect(instructions).toContain('paseo_pm_get_turn');
+  expect(instructions).not.toMatch(/\bpm_briefing\b/);
+  expect(launch?.tools.map(t => t.name)).toContain('pm_briefing');
+});
+
 test.each([
   { provider: 'codex', model: 'gpt-6.2-astra', expectedMode: 'auto', hasOptions: true },
   { provider: 'opencode', model: 'zhipuai-coding-plan/glm-5.4', expectedMode: 'plan', hasOptions: true },

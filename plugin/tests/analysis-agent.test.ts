@@ -5,7 +5,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { z } from 'zod';
 import type { PaseoAgentCreateOptions, PaseoClient } from '@getpaseo/client';
 import type { AgentToolContext, PluginSessionOpenRequest } from '@getpaseo/plugin/server';
-import { analysisAgents, extractStructuredOutput, submitToolName } from '../server/analysis-agent.ts';
+import { analysisAgents, exposedToolName, extractStructuredOutput, submitToolName } from '../server/analysis-agent.ts';
 import { isAnalysisWorker } from '../../src/shared/model-settings.ts';
 
 const dirs: string[] = [];
@@ -212,7 +212,7 @@ test.each([
   const expectedSubmit = submitToolName(expectedProvider, call.outputSchema);
   const create = vi.fn(async (options: PaseoAgentCreateOptions) => {
     expect(options.config.provider).toBe(expectedSpec);
-    expect(options.config.systemPrompt).toContain(`call the ${expectedSubmit} tool`);
+    expect(options.config.systemPrompt).toContain(`call the ${exposedToolName(expectedProvider, expectedSubmit)} tool`);
     expect(options.config.systemPrompt).not.toContain('mcp__paseo__submit_analysis');
     checkConfig(options.config);
     // A request claiming the wrong provider must still be rejected.

@@ -37,6 +37,16 @@ export function submitToolName(provider: string, outputSchema: Record<string, un
   return `${submit}_${hash}`;
 }
 
+/**
+ * The name a provider exposes a Paseo agent tool under. Claude sees `mcp__paseo__<name>` and OpenCode's tool
+ * bridge registers `paseo_<name>`, so every instruction that names a tool has to use the exposed name.
+ */
+export function exposedToolName(provider: string, name: string): string {
+  if (provider === 'claude') return 'mcp__paseo__' + name;
+  if (provider === 'opencode') return 'paseo_' + name;
+  return name;
+}
+
 /** Extracts and schema-validates a JSON value from prose or fenced ```json blocks when a worker skips `submit_analysis`. */
 export function extractStructuredOutput(
   text: string | null | undefined,
@@ -154,7 +164,7 @@ async function buildWorkerConfig(
 
   const scopeHint = '\nYou are a background analysis worker. Do not run shell commands, inspect or modify files, or use unrelated tools; only use the provided analysis tools.';
   const submitHint = expectsStructured
-    ? `\nAfter finishing the requested work, call the ${submitName} tool with the result, then end your turn.`
+    ? `\nAfter finishing the requested work, call the ${exposedToolName(target.provider, submitName)} tool with the result, then end your turn.`
     : '';
   const systemPrompt = call.system + scopeHint + submitHint;
 
@@ -253,7 +263,7 @@ export function analysisAgents(client: AnalysisClient, stateRoot: string) {
       }));
     }
     const env = request.provider === 'claude' ? { ...request.env, ENABLE_TOOL_SEARCH: 'false' } : request.env;
-    const submitTool = request.provider === 'claude' ? 'mcp__paseo__' + job.submitName : job.submitName;
+    const submitTool = exposedToolName(request.provider, job.submitName);
     const appendSystemPrompt = expectsStructured
       ? [
           ...(request.appendSystemPrompt ?? []),
@@ -270,7 +280,7 @@ export function analysisAgents(client: AnalysisClient, stateRoot: string) {
     const job: Job = { call, provider: target.provider, submitName, workspaceId: null, created: false, submitted: false };
     const expectsStructured = call.outputSchema !== undefined;
     const outputValidator = expectsStructured ? z.fromJSONSchema(call.outputSchema!) : undefined;
-    const submitTool = target.provider === 'claude' ? 'mcp__paseo__' + submitName : submitName;
+    const submitTool = exposedToolName(target.provider, submitName);
     const timeout = call.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeout)]);
     const toolNames = [...(call.tools ?? []).map(t => t.name), ...(expectsStructured ? [submitName] : [])];

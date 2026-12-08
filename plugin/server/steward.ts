@@ -10,6 +10,7 @@ import type { DomainDeps } from '../../src/domain/types.ts';
 import type { OverviewSources } from '../../src/mcp/context-tools.ts';
 import { readTools } from '../../src/mcp/read-tools.ts';
 import { formatPaseoModel, type StewardModel } from '../../src/shared/model-settings.ts';
+import { exposedToolName } from './analysis-agent.ts';
 
 const role = [
   'You are the project steward. Answer progress questions in English and coordinate agents when the user requests it. The initial snapshot is dated.',
@@ -24,6 +25,16 @@ const role = [
 const label = 'task-manager/role';
 const boardTools = new Set(['pm_overview', 'pm_get_brief', 'pm_get_project', 'pm_timeline', 'pm_search', 'pm_list_sessions',
   'pm_get_session', 'pm_get_turn', 'pm_read_raw', 'pm_briefing', 'pm_home', 'pm_board', 'pm_module', 'pm_get_source']);
+
+/**
+ * OpenCode's Paseo tool bridge exposes every attached tool as `paseo_<name>`, so the role has to name the board tools
+ * the way this provider shows them. Claude reaches them through its own MCP namespaces and keeps the bare names.
+ */
+function roleFor(provider: string): string {
+  if (provider !== 'opencode') return role;
+  const names = [...boardTools].sort((a, b) => b.length - a.length).join('|');
+  return role.replace(new RegExp(`\\b(${names})\\b`, 'g'), match => exposedToolName(provider, match));
+}
 
 function stewardConfig(model: StewardModel): PaseoAgentConfig {
   const providerSpec = formatPaseoModel(model.provider, model.model);
@@ -102,7 +113,7 @@ export async function openSteward(request: PluginSessionOpenRequest, ready: () =
   if (request.labels[label] !== 'steward' || request.purpose !== 'interactive') return;
   const { db, deps, sources } = await ready();
   const definitions = readTools(db, deps, 'steward', sources, 'en').filter(t => boardTools.has(t.name));
-  const instructions = [...(request.appendSystemPrompt ?? []), role];
+  const instructions = [...(request.appendSystemPrompt ?? []), roleFor(request.provider)];
   if (request.reason === 'create') {
     const at = deps.now().toISOString();
     const overview = await definitions.find(t => t.name === 'pm_overview')!.handler({});

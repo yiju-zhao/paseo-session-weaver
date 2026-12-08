@@ -7,11 +7,12 @@ import type { PluginServerContext } from '@getpaseo/plugin/server';
 import type { RunningCenter } from '../../src/server/center.ts';
 import type { Settings } from '../../src/server/settings.ts';
 import {
-  canonicalProbeModel, formatPaseoModel, LLM_ROLES, MODEL_PROVIDERS, modelRef, resolveProbeModel,
+  canonicalProbeModel, formatPaseoModel, LLM_ROLES, MODEL_PROVIDERS, modelRef, parsePaseoModel, resolveProbeModel,
   type CatalogModel, type ModelProvider,
 } from '../../src/shared/model-settings.ts';
 import { SDK_STRUCTURED_OUTPUT_RETRIES } from '../../src/understand/agent-sdk.ts';
 import { directAccess } from '../../src/understand/api-runner.ts';
+import { exposedToolName } from './analysis-agent.ts';
 import { modelCatalog, modelSettings, workerCheck, type ProbeMode } from '../shared/models.ts';
 
 const ROLE_LABEL = { digest: 'Session digest', curate: 'Project curator', restage: 'Stage review' } as const;
@@ -163,6 +164,8 @@ export async function testProvider(
     return { status: 'failed', message: 'No model to test with. Load the provider’s models first.' };
   }
   const token = randomUUID();
+  // Paseo runs the probe through one of its own providers, which may expose the tool under another name.
+  const probeTool = provider === 'paseo' ? exposedToolName(parsePaseoModel(chosen.id).provider, 'read_probe') : 'read_probe';
   let toolCalled = false;
   if (mode === 'steward') {
     // Ask Steward calls board tools and replies in prose (never `submit_analysis`), so verify tool execution + token echo directly.
@@ -171,8 +174,8 @@ export async function testProvider(
       model: modelRef({ provider, model: chosen.id }),
       maxTurns: PROBE_MAX_TURNS,
       timeoutMs: PROBE_TIMEOUT_MS,
-      system: 'This is a synthetic Steward connection test. Call read_probe to get the verification token, then reply with that exact token.',
-      prompt: 'Call read_probe to get the verification token, then include that exact token in your reply.',
+      system: `This is a synthetic Steward connection test. Call ${probeTool} to get the verification token, then reply with that exact token.`,
+      prompt: `Call ${probeTool} to get the verification token, then include that exact token in your reply.`,
       tools: [{
         name: 'read_probe',
         description: 'Read the synthetic test token.',
@@ -200,8 +203,8 @@ export async function testProvider(
     model: modelRef({ provider, model: chosen.id }),
     maxTurns: PROBE_MAX_TURNS,
     timeoutMs: PROBE_TIMEOUT_MS,
-    system: 'This is a synthetic connection test. Read the token using read_probe, then return it as structured output.',
-    prompt: 'Call read_probe to get the token, then return { "token": "<the token>" } as the result.',
+    system: `This is a synthetic connection test. Read the token using ${probeTool}, then return it as structured output.`,
+    prompt: `Call ${probeTool} to get the token, then return { "token": "<the token>" } as the result.`,
     tools: [{
       name: 'read_probe',
       description: 'Read the synthetic test token.',
