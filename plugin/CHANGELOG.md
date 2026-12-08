@@ -1,3 +1,7 @@
+**December 8, 2026 · v0.2.10 — OpenCode Paseo Tool Naming Fix (PR #1)**
+
+- **Provider-Accurate Paseo Tool Names on OpenCode**: Added `exposedToolName(provider, name)` so analysis worker prompts, `agent.open.before` instructions, structured-output retry nudges, **Settings → Models → Test** probes, and **Ask Steward** instructions name Paseo agent tools exactly as each provider exposes them (`paseo_<name>` on OpenCode, `mcp__paseo__<name>` on Claude, bare name elsewhere) — fixing `Worker ended without submitting its analysis.` (`bad_output`) failures and enabling OpenCode Steward board tool calls (`paseo_pm_*`). Thanks to `@RRaAy-H` (#1).
+
 **December 8, 2026 · v0.2.9 — Per-Device Weaving Controls, Offline Cleanup, Collapsible Providers & OpenCode Bridge Fix**
 
 - **Connected vs Offline & Legacy Devices (`By device`)**: Separated currently connected Paseo devices from historical offline/legacy sources in **Settings → Projects** (and Client Mode **Sync**). Main **By device** rows now show only active online devices (for example `3 connected · 2 offline`), while historical disconnected devices collapse into an **Offline & legacy** drawer instead of labeling zero-turn legacy sources as `Connected`.
