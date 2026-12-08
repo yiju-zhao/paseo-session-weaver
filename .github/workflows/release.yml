@@ -1,0 +1,263 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump level (auto derives from Conventional Commits)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      title:
+        description: Optional headline for plugin/CHANGELOG.md
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Determine release action
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Decide publish vs Release PR
+        id: plan
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          CURRENT_VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${CURRENT_VERSION}"
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "action=publish" >> "$GITHUB_OUTPUT"
+            echo "version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "Detected untagged release version ${TAG} on main -> publishing release."
+            exit 0
+          fi
+
+          PLAN_JSON="$(node scripts/release.ts plan --bump "${INPUT_BUMP}")"
+          echo "$PLAN_JSON"
+          SHOULD_RELEASE="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.shouldRelease ? 'true' : 'false');" "$PLAN_JSON")"
+          if [ "$SHOULD_RELEASE" = "true" ]; then
+            NEXT_VERSION="$(node -e "const p = JSON.parse(process.argv[1]); console.log(p.nextVersion);" "$PLAN_JSON")"
+            echo "action=release_pr" >> "$GITHUB_OUTPUT"
+            echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=v${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=noop" >> "$GITHUB_OUTPUT"
+            echo "version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    name: Tag, GitHub Release & Paseo Registry
+    needs: detect
+    if: needs.detect.outputs.action == 'publish'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            plugin/package-lock.json
+
+      - name: Verify release policy, typecheck & build
+        run: |
+          npm ci --ignore-scripts
+          npm --prefix plugin ci --ignore-scripts
+          npm run typecheck
+          npm --prefix plugin run typecheck
+          npm --prefix plugin run build
+          npm --prefix plugin test -- tests/release-policy.test.ts
+          npm ci --omit=dev --ignore-scripts --dry-run
+          npm --prefix plugin ci --omit=dev --ignore-scripts --dry-run
+
+      - name: Create annotated tag & GitHub Release
+        id: gh_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ needs.detect.outputs.version }}
+          TARGET_TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          NOTES_JSON="$(node scripts/release.ts notes --version "${TARGET_VERSION}" --commit "${GITHUB_SHA}")"
+          RELEASE_TITLE="$(node -e "console.log(JSON.parse(process.argv[1]).releaseTitle)" "$NOTES_JSON")"
+          RELEASE_BODY="$(node -e "console.log(JSON.parse(process.argv[1]).releaseBody)" "$NOTES_JSON")"
+          REGISTRY_TITLE="$(node -e "console.log(JSON.parse(process.argv[1]).registryTitle)" "$NOTES_JSON")"
+          REGISTRY_BODY="$(node -e "console.log(JSON.parse(process.argv[1]).registryBody)" "$NOTES_JSON")"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TARGET_TAG}" -m "${TARGET_TAG}" "${GITHUB_SHA}"
+          git push origin "${TARGET_TAG}"
+
+          printf '%s\n' "$RELEASE_BODY" > /tmp/release-notes.md
+          RELEASE_URL="$(gh release create "${TARGET_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${RELEASE_TITLE}" \
+            --notes-file /tmp/release-notes.md)"
+          echo "release_url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+
+          printf '%s\n' "$REGISTRY_TITLE" > /tmp/registry-title.txt
+          printf '%s\n' "$REGISTRY_BODY" > /tmp/registry-body.md
+
+      - name: Submit to Paseo Plugin Registry (optional via PASEO_REGISTRY_TOKEN)
+        id: registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.PASEO_REGISTRY_TOKEN }}
+          TARGET_TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          if [ -z "${REGISTRY_TOKEN}" ]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            echo "PASEO_REGISTRY_TOKEN secret is not configured; skipping automatic getpaseo/plugins submission."
+            exit 0
+          fi
+          ISSUE_URL="$(GH_TOKEN="${REGISTRY_TOKEN}" gh issue create \
+            --repo getpaseo/plugins \
+            --label submission \
+            --title "$(cat /tmp/registry-title.txt)" \
+            --body-file /tmp/registry-body.md)"
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+          echo "issue_url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Write publish summary
+        env:
+          TARGET_TAG: ${{ needs.detect.outputs.tag }}
+          RELEASE_URL: ${{ steps.gh_release.outputs.release_url }}
+          REGISTRY_SKIPPED: ${{ steps.registry.outputs.skipped }}
+          REGISTRY_URL: ${{ steps.registry.outputs.issue_url }}
+        run: |
+          {
+            echo "## Published ${TARGET_TAG}"
+            echo ""
+            echo "- **GitHub Release**: ${RELEASE_URL}"
+            if [ "${REGISTRY_SKIPPED}" = "false" ]; then
+              echo "- **Paseo Plugin Registry**: ${REGISTRY_URL}"
+            else
+              echo "- **Paseo Plugin Registry**: Skipped (add repository secret \`PASEO_REGISTRY_TOKEN\` with Issues: Write on \`getpaseo/plugins\` to automate submissions)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release_pr:
+    name: Create or update Release PR
+    needs: detect
+    if: needs.detect.outputs.action == 'release_pr'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            plugin/package-lock.json
+
+      - name: Prepare version bump & changelog
+        id: prep
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_TITLE: ${{ inputs.title || '' }}
+        run: |
+          git checkout -B release/next
+          if [ -n "${INPUT_TITLE}" ]; then
+            PREP_JSON="$(node scripts/release.ts prepare --bump "${INPUT_BUMP}" --title "${INPUT_TITLE}")"
+          else
+            PREP_JSON="$(node scripts/release.ts prepare --bump "${INPUT_BUMP}")"
+          fi
+          echo "$PREP_JSON"
+          NEXT_VERSION="$(node -e "console.log(JSON.parse(process.argv[1]).nextVersion)" "$PREP_JSON")"
+          SECTION_MD="$(node -e "console.log(JSON.parse(process.argv[1]).sectionMarkdown)" "$PREP_JSON")"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$SECTION_MD" > /tmp/pr-changelog.md
+
+      - name: Verify Release PR passes full CI suite
+        run: |
+          npm ci --ignore-scripts
+          npm --prefix plugin ci --ignore-scripts
+          npm run typecheck
+          npm --prefix plugin run typecheck
+          npm --prefix plugin run build
+          npm test
+          npm --prefix plugin test
+          npm --prefix plugin run test:compat
+          npm ci --omit=dev --ignore-scripts --dry-run
+          npm --prefix plugin ci --omit=dev --ignore-scripts --dry-run
+
+      - name: Push release/next branch and open/update Release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.prep.outputs.tag }}
+          TARGET_VERSION: ${{ steps.prep.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json plugin/package.json plugin/package-lock.json README.md README-zh.md plugin/CHANGELOG.md
+          git commit -m "chore(release): bump version to ${TARGET_TAG}"
+          git push --force origin release/next
+
+          {
+            printf '## Release %s\n\n' "${TARGET_TAG}"
+            printf 'Merging this PR to `main` automatically:\n'
+            printf '1. Verifies `release-policy.test.ts`, typecheck, build, and locked `npm ci`.\n'
+            printf '2. Creates and pushes annotated tag `%s`.\n' "${TARGET_TAG}"
+            printf '3. Publishes the GitHub Release using the `plugin/CHANGELOG.md` notes below.\n'
+            printf '4. Submits the update to `getpaseo/plugins` (when `PASEO_REGISTRY_TOKEN` is configured).\n\n'
+            printf 'Feel free to edit `plugin/CHANGELOG.md` on this branch before merging to polish the release notes.\n\n'
+            printf -- '---\n\n'
+            cat /tmp/pr-changelog.md
+          } > /tmp/pr-body.md
+
+          PR_TITLE="chore(release): release ${TARGET_TAG}"
+          EXISTING_PR="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head release/next --base main --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --repo "${GITHUB_REPOSITORY}" --title "${PR_TITLE}" --body-file /tmp/pr-body.md
+            echo "Updated open Release PR #${EXISTING_PR} for ${TARGET_TAG}."
+          else
+            gh pr create --repo "${GITHUB_REPOSITORY}" --head release/next --base main --title "${PR_TITLE}" --body-file /tmp/pr-body.md
+          fi
