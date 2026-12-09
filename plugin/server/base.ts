@@ -18,14 +18,15 @@ import { OpRejected, type DomainDeps } from '../../src/domain/types.ts';
 import type { OverviewSources } from '../../src/mcp/context-tools.ts';
 import type { RunningCenter } from '../../src/server/center.ts';
 import type { ChangeFeed } from '../../src/server/change-feed.ts';
-import { collectionHealth, configuredSources } from '../../src/server/coverage.ts';
+import { collectionHealth, configuredSources, sourceState } from '../../src/server/coverage.ts';
 import { requestSync } from '../../src/server/http.ts';
 import { searchBase } from '../../src/server/search.ts';
 import { listSessions, mergeTarget, sessionTitles } from '../../src/server/sessions-repo.ts';
+import { sourceHealth, type SourceRow } from '../../src/server/sources-repo.ts';
 import { assignShortIds } from '../../src/shared/session-key.ts';
 import type { StreamMessage } from '../../src/shared/stream-protocol.ts';
 import {
-  isHostWeavingPaused, MAP_MAX_FAILURES, mapQueue, mapQueueProgress, normalizeHostKey, purgeOfflineHostData,
+  isHostWeavingPaused, MAP_MAX_FAILURES, mapQueue, mapQueueProgress, normalizeHostKey, onlineHosts, purgeOfflineHostData,
   queueMapBackfill, readMapLanguage, retryFailedMaps, reweaveSessionMap, setHostWeavingPaused, writeMapLanguage,
 } from '../../src/understand/chapters.ts';
 import type { SchedulerActivity } from '../../src/understand/scheduler.ts';
@@ -199,18 +200,26 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
     for (const notify of homeListeners) notify();
   };
 
-  server.handle(baseHome, ({ area, language }) => read(({ db, sources }, now) => ({ ...homeLines(db, now, { area }, language), sources: collectionHealth(db, sources.config, now) })));
-  server.handle(baseWorkspace, ({ directory, serverId, language }) => read(({ db }, now) => {
+  // When running as a Paseo plugin (`paseoHostSelection` set), only surface currently connected Paseo daemons
+  // across Dashboard, Project Pages, and Session rows — never stale disconnected or legacy non-Paseo hosts.
+  const allowedHostsOf = (db: DatabaseSync, sources: OverviewSources, now: Date): ReadonlySet<string> | undefined =>
+    sources.config.paseoHostSelection ? onlineHosts(db, now) : undefined;
+
+  server.handle(baseHome, ({ area, language }) => read(({ db, sources }, now) => ({
+    ...homeLines(db, now, { area }, language, { allowedHosts: allowedHostsOf(db, sources, now) }),
+    sources: collectionHealth(db, sources.config, now),
+  })));
+  server.handle(baseWorkspace, ({ directory, serverId, language }) => read(({ db, sources }, now) => {
     const sessions = db.prepare(`SELECT DISTINCT o.session_key FROM session_sources o JOIN ingest_sources s USING(source_id)
       WHERE s.kind='paseo' AND s.server_id=? AND o.cwd=?`).all(serverId, directory);
     if (!sessions.length) return [];
     const links = sessionLinks(db);
     const ids = new Set(sessions.flatMap((observation) => links.get(String(observation.session_key)) ?? []).map((project) => project.id));
     if (ids.size === 0) return [];
-    return homeLines(db, now, {}, language).lines.filter((line) => ids.has(line.project_id));
+    return homeLines(db, now, {}, language, { allowedHosts: allowedHostsOf(db, sources, now) }).lines.filter((line) => ids.has(line.project_id));
   }));
-  server.handle(baseProject, ({ id, language }) => read(({ db }, now) => {
-    const board = getProjectBoard(db, now, id, language);
+  server.handle(baseProject, ({ id, language }) => read(({ db, sources }, now) => {
+    const board = getProjectBoard(db, now, id, language, { allowedHosts: allowedHostsOf(db, sources, now) });
     if (board === null) return null;
     const labelled = sourceLabeller(db, board.modules.flatMap((module) => module.slots.flatMap((slot) => slot.shown)));
     const baseline = board.modules.find((module) => module.id === 'experiments')?.slots.find((slot) => slot.id === 'baseline')?.shown[0]?.content;
@@ -221,9 +230,10 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
       }),
     };
   }));
-  server.handle(baseSessions, ({ project, include_recent }) => read(({ db }, now) => {
+  server.handle(baseSessions, ({ project, include_recent }) => read(({ db, sources }, now) => {
     const agent = db.prepare(agentObservation);
-    return listBoardSessions(db, now, project ?? null, { includeRecent: include_recent }).map(({ key, ...session }) => ({
+    const allowedHosts = allowedHostsOf(db, sources, now);
+    return listBoardSessions(db, now, project ?? null, { includeRecent: include_recent, allowedHosts }).map(({ key, ...session }) => ({
       ...session, agent: (agent.get(key) as { agentId: string; serverId: string } | undefined) ?? null,
     }));
   }));
@@ -440,15 +450,47 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
     }));
     const gaps = new Map(overview.sources.map((s) => [s.id, s]));
     const configured = configuredSources(db, sources.config);
-    const observations = sessions.flatMap((s) => s.sources).filter((o) => configured.has(o.source_id));
+    const sourceRows = new Map(
+      (db.prepare('SELECT * FROM ingest_sources WHERE retired_at IS NULL').all() as SourceRow[])
+        .map((row) => [row.source_id, row]),
+    );
+    const activeSourceIds = new Set(configured.keys());
+    // Include actively connected Client Mode pushing Paseo companions alongside directly collected hosts.
+    const clientPushRows: SourceRow[] = [];
+    if (sources.config.paseoHostSelection) {
+      for (const row of sourceRows.values()) {
+        if (row.kind !== 'paseo' || activeSourceIds.has(row.source_id)) continue;
+        const health = sourceHealth(row, now);
+        if (health.collectorAlive && health.daemonOk) {
+          activeSourceIds.add(row.source_id);
+          clientPushRows.push(row);
+        }
+      }
+    }
+    const observations = sessions.flatMap((s) => s.sources).filter((o) => activeSourceIds.has(o.source_id));
     const contentGaps = observations.reduce((count, o) => count + o.gaps, 0);
     const incomplete = observations.filter((o) => o.content_state && o.content_state !== 'current').length;
-    const machines = [...configured].map(([id, source]) => ({
-      id,
-      machine: source.machine,
-      state: gaps.get(id)?.state ?? 'ok',
-      last_sync: gaps.get(id)?.last_sync ?? null,
-    }));
+    const machines = [
+      ...[...configured].map(([id, source]) => {
+        const row = sourceRows.get(id);
+        return {
+          id,
+          machine: source.machine,
+          state: gaps.get(id)?.state ?? sourceState(row, now),
+          last_sync: row?.last_snapshot_at ?? row?.collector_heartbeat ?? gaps.get(id)?.last_sync ?? null,
+          serverId: row?.server_id ?? null,
+          mode: 'direct' as const,
+        };
+      }),
+      ...clientPushRows.map((row) => ({
+        id: row.source_id,
+        machine: row.machine,
+        state: 'ok' as const,
+        last_sync: row.last_snapshot_at ?? row.collector_heartbeat ?? null,
+        serverId: row.server_id ?? null,
+        mode: 'client_push' as const,
+      })),
+    ];
     const hosts = sources.config.paseoHostSelection?.();
     if (markRead) markOverviewRead(db, 'panel', now, overview.last_event_id);
     return {

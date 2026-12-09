@@ -445,12 +445,15 @@ describe('Client React Native compatibility and Models UI contracts', () => {
     expect(settingsScreenSource).toContain('<SettingsSection title="Overview">');
     expect(settingsScreenSource).toContain('const footer = <SettingsFooter');
     expect(settingsScreenSource).toContain('{footer}');
-    // Client Mode renders its dedicated Sync tab (`ClientSyncSettings` + read-only `SessionMapSettings`)
-    // and never duplicates `ClientConnectionSettings` outside General.
+    // Client Mode renders its dedicated Sync tab (`ClientSyncSettings` + `remoteOnly` sync coverage),
+    // never duplicates `ClientConnectionSettings` outside General, and keeps Projects free of host/legacy lists.
     expect(settingsScreenSource).toContain('<ClientSyncSettings');
-    expect(settingsScreenSource).toContain('readOnly');
+    expect(settingsScreenSource).toContain('remoteOnly');
     expect(settingsScreenSource.match(/<ClientConnectionSettings\b/g)?.length).toBe(1);
     expect(settingsScreenSource).not.toContain('ClientModeNotice');
+    const projectsSettingsSource = readPluginFile('client/base/settings.tsx');
+    expect(projectsSettingsSource).not.toContain('By device');
+    expect(projectsSettingsSource).not.toContain('Offline & legacy');
   });
 
   it('keeps Models UI provider chevrons clickable inside Pressable, folds inactive providers once one is enabled, tests on selected models only, and allows manual custom model IDs when /models fails', async () => {
@@ -855,10 +858,72 @@ describe('Client React Native compatibility and Models UI contracts', () => {
     }, now);
     expect(pausedDeviceOnly.shouldPoll).toBe(false);
     expect(pausedDeviceOnly.statusTone).toBe('muted');
-    expect(pausedDeviceOnly.statusLine).toContain('paused device');
+    expect(pausedDeviceOnly.statusLine).toContain('paused host');
+
+    // Offline/legacy hosts are excluded from Projects coverage totals and active status.
+    const withLegacyHosts = summarizeMapQueue({
+      due: 0,
+      stopped: 0,
+      unmapped: 0,
+      progress: {
+        mapped: 238,
+        total: 238,
+        dueLive: 0,
+        dueBackfill: 0,
+        enabled: true,
+        weavingMode: 'auto',
+        activeKind: null,
+        activeLabel: null,
+        aheadReviews: 0,
+        aheadCurates: 0,
+        aheadRealtimeDigests: 0,
+        aheadModules: 0,
+        aheadBackfillDigests: 0,
+        pausedUntil: null,
+        pauseReason: null,
+        lastError: null,
+        lastMappedAt: null,
+        byHost: [
+          { host: 'gx10-090e', mapped: 158, due: 0, stopped: 0, unmapped: 0, total: 158, lastMappedAt: null, online: true, paused: false },
+          { host: 'mac-mini', mapped: 70, due: 0, stopped: 0, unmapped: 0, total: 70, lastMappedAt: null, online: true, paused: false },
+          { host: 'eason’s MacBook Pro', mapped: 5, due: 0, stopped: 0, unmapped: 0, total: 5, lastMappedAt: null, online: true, paused: false },
+          { host: 'gx10-c757', mapped: 5, due: 0, stopped: 0, unmapped: 0, total: 5, lastMappedAt: null, online: false, paused: false },
+          { host: 'laptop', mapped: 0, due: 0, stopped: 0, unmapped: 0, total: 0, lastMappedAt: null, online: false, paused: false },
+        ],
+      },
+    }, now);
+    expect(withLegacyHosts.countsLabel).toBe('233 / 233');
+    expect(withLegacyHosts.percent).toBe(100);
+    expect(withLegacyHosts.statusLine).toBe('All 233 sessions woven into memory & maps.');
 
     expect(isCurrentDeviceHost('MBP', 'mbp', 'srv_mbp')).toBe(true);
     expect(isCurrentDeviceHost('srv_mbp', 'mbp', 'srv_mbp')).toBe(true);
     expect(isCurrentDeviceHost('mac-mini', 'mbp', 'srv_mbp')).toBe(false);
+
+    const { mergeConnectedHosts } = await import('../client/base/host-model.ts');
+    const merged = mergeConnectedHosts({
+      directory: [
+        { serverId: 'srv_mini', label: 'eason’s Mac mini', isLocal: true, status: 'online' },
+        { serverId: 'srv_gx10', label: 'gx10-090e', isLocal: false, status: 'online' },
+      ],
+      selectedHosts: ['srv_mini', 'srv_gx10'],
+      overviewMachines: [
+        { id: 'paseo-mac-mini', machine: 'mac-mini', state: 'ok', last_sync: '2026-12-09T21:43:34.000Z', serverId: 'srv_mini', mode: 'direct' },
+        { id: 'paseo-gx10-090e', machine: 'gx10-090e', state: 'ok', last_sync: '2026-12-09T21:43:33.000Z', serverId: 'srv_gx10', mode: 'direct' },
+        { id: 'paseo-mbp', machine: 'eason’s MacBook Pro', state: 'ok', last_sync: '2026-12-09T21:43:34.000Z', serverId: 'srv_mbp', mode: 'client_push' },
+      ],
+      byHost: [
+        { host: 'mac-mini', mapped: 70, due: 0, stopped: 0, unmapped: 0, total: 70, lastMappedAt: null, online: true, paused: false },
+        { host: 'gx10-090e', mapped: 158, due: 0, stopped: 0, unmapped: 0, total: 158, lastMappedAt: null, online: true, paused: false },
+        { host: 'eason’s MacBook Pro', mapped: 5, due: 0, stopped: 0, unmapped: 0, total: 5, lastMappedAt: null, online: true, paused: false },
+        { host: 'gx10-c757', mapped: 5, due: 0, stopped: 0, unmapped: 0, total: 5, lastMappedAt: null, online: false, paused: false },
+        { host: 'laptop', mapped: 0, due: 0, stopped: 0, unmapped: 0, total: 0, lastMappedAt: null, online: false, paused: false },
+      ],
+    });
+    expect(merged.map((r) => ({ label: r.label, kind: r.kind, weaving: r.weaving?.host, lastSync: r.lastSyncAt }))).toEqual([
+      { label: 'eason’s Mac mini', kind: 'local', weaving: 'mac-mini', lastSync: '2026-12-09T21:43:34.000Z' },
+      { label: 'gx10-090e', kind: 'direct', weaving: 'gx10-090e', lastSync: '2026-12-09T21:43:33.000Z' },
+      { label: 'eason’s MacBook Pro', kind: 'client_push', weaving: 'eason’s MacBook Pro', lastSync: '2026-12-09T21:43:34.000Z' },
+    ]);
   });
 });

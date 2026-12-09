@@ -357,7 +357,7 @@ export function SettingsScreen(props: SettingsScreenProps): ReactElement {
   const queueQuery = useQuery({
     queryKey: queryKeys.base(props.host.id, 'map-queue', {}),
     queryFn: () => readQueue({}),
-    enabled: category === 'projects' || (isRemoteMode && category === 'sources') || !nativeCategory,
+    enabled: category === 'projects' || category === 'sources' || category === 'system' || !nativeCategory,
     staleTime: SETTINGS_SUMMARY_STALE_MS,
     retry: false,
   });
@@ -390,18 +390,31 @@ export function SettingsScreen(props: SettingsScreenProps): ReactElement {
     .filter(p => p.enabled && p.ready)
     .map(p => p.provider);
 
+  const onlineMachinesCount = machines ? machines.filter(m => m.state === 'ok').length : 0;
+  const connectedHostSummary = machines && machines.length > 0
+    ? `${onlineMachinesCount}/${machines.length} Paseo ${machines.length === 1 ? 'host' : 'hosts'} connected`
+    : selectedHostsCount !== undefined
+      ? `${selectedHostsCount} ${selectedHostsCount === 1 ? 'host' : 'hosts'} selected`
+      : null;
+
+  const connectedByHost = queueValue?.progress?.byHost?.filter(h => h.online !== false);
+  const connectedMapped = connectedByHost && connectedByHost.length > 0
+    ? connectedByHost.reduce((sum, h) => sum + h.mapped, 0)
+    : queueValue?.progress?.mapped;
+  const connectedTotal = connectedByHost && connectedByHost.length > 0
+    ? connectedByHost.reduce((sum, h) => sum + h.total, 0)
+    : queueValue?.progress?.total;
+
   const summaries: Partial<Record<SettingsCategory, string | null>> = {
     general: `${derived.pill.label} · v${pkg.version}`,
     sources: isRemoteMode
       ? [
           remoteUrl ? `Host center ${remoteUrl}` : 'Client Mode sync',
-          queueValue?.progress ? `${queueValue.progress.mapped} / ${queueValue.progress.total} sessions woven` : null,
+          connectedTotal ? `${connectedMapped} / ${connectedTotal} sessions woven` : null,
         ].filter(Boolean).join(' · ')
-      : selectedHostsCount !== undefined
-        ? `${selectedHostsCount} ${selectedHostsCount === 1 ? 'host' : 'hosts'} selected${machines && machines.length > 0 ? ` · ${machines.filter(m => m.state === 'ok').length}/${machines.length} online` : ''}`
-        : null,
-    projects: queueValue?.progress
-      ? `${areasList ? `${areasList.length} ${areasList.length === 1 ? 'area' : 'areas'} · ` : ''}${queueValue.progress.mapped} / ${queueValue.progress.total} sessions mapped`
+      : connectedHostSummary,
+    projects: connectedTotal !== undefined
+      ? `${areasList ? `${areasList.length} ${areasList.length === 1 ? 'area' : 'areas'} · ` : ''}${connectedMapped} / ${connectedTotal} sessions woven`
       : areasList ? `${areasList.length} ${areasList.length === 1 ? 'area' : 'areas'}` : null,
     models: readyModelNames.length > 0
       ? `Ready: ${readyModelNames.join(', ')}`
@@ -435,24 +448,17 @@ export function SettingsScreen(props: SettingsScreenProps): ReactElement {
     isRemoteMode ? (
       <>
         <ClientSyncSettings host={props.host} theme={props.theme} />
-        <SessionMapSettings
-          hostId={props.host.id}
-          readOnly
-          currentHostLabel={props.host.label}
-          currentHostId={props.host.id}
-          remoteUrl={remoteUrl}
-        />
-        <SourceSettings hostId={props.host.id} />
+        <SourceSettings hostId={props.host.id} remoteOnly />
       </>
     ) : (
       <>
         <HostSettings {...props} />
-        <SourceSettings hostId={props.host.id} />
+        <SourceSettings hostId={props.host.id} theme={props.theme} />
       </>
     )
   ) : category === 'projects' ? (
     <>
-      <SessionMapSettings hostId={props.host.id} currentHostLabel={props.host.label} currentHostId={props.host.id} />
+      <SessionMapSettings hostId={props.host.id} />
       <AreaSettings hostId={props.host.id} />
     </>
   ) : category === 'models' ? (

@@ -21,14 +21,14 @@ export const SETTINGS_CATEGORIES = [
     screenId: 'sources',
     title: 'Sources',
     icon: 'Server',
-    blurb: 'Collection hosts, history import & sync',
+    blurb: 'Connected Paseo hosts, per-host weaving & sync',
   },
   {
     id: 'projects',
     screenId: 'projects',
     title: 'Projects',
     icon: 'FolderKanban',
-    blurb: 'Areas & Session Map progress',
+    blurb: 'Context weaving rules, map language & areas',
   },
   {
     id: 'models',

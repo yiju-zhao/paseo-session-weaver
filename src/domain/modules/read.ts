@@ -110,8 +110,13 @@ export function noSessions(): SessionSummary {
 /**
  * Every tracked session, summed up per project it is linked to (a session linked to two projects counts in both), and
  * `unlinked` for those linked to none. Sessions the user ignores are left out.
+ * When `options.allowedHosts` is given, only hosts in that set are surfaced in `summary.hosts` (hiding disconnected/legacy hosts).
  */
-export function summarizeSessions(db: DatabaseSync, now: Date): { byProject: Map<string, SessionSummary>; unlinked: SessionSummary } {
+export function summarizeSessions(
+  db: DatabaseSync,
+  now: Date,
+  options: { allowedHosts?: ReadonlySet<string> } = {},
+): { byProject: Map<string, SessionSummary>; unlinked: SessionSummary } {
   const turns = db.prepare('SELECT session_key, max(coalesce(ts_end, ts_start)) AS at FROM turns GROUP BY session_key').all() as Array<{ session_key: string; at: string | null }>;
   const lastTurn = new Map(turns.map((turn) => [turn.session_key, turn.at]));
   const links = db
@@ -121,13 +126,15 @@ export function summarizeSessions(db: DatabaseSync, now: Date): { byProject: Map
     )
     .all() as Array<{ session_key: string; project_id: string }>;
   const linksOf = Map.groupBy(links, (link) => link.session_key);
+  const { allowedHosts } = options;
 
   const byProject = new Map<string, SessionSummary>();
   const unlinked = noSessions();
   for (const session of listSessions(db, {}, now)) {
     if (session.ignored || session.merged_into !== null) continue;
     const { bucket } = session;
-    const host = session.machine?.trim() || '';
+    const rawHost = session.machine?.trim() || '';
+    const host = rawHost !== '' && (!allowedHosts || allowedHosts.has(rawHost)) ? rawHost : '';
     const activity = later(lastTurn.get(session.key) ?? null, session.status_changed_at);
     const summaries = (linksOf.get(session.key) ?? []).map((link) => {
       const found = byProject.get(link.project_id) ?? noSessions();
@@ -180,7 +187,7 @@ export function listBoardSessions(
   db: DatabaseSync,
   now: Date,
   projectId: string | null,
-  opts: { includeRecent?: boolean; recentLimit?: number } = {},
+  opts: { includeRecent?: boolean; recentLimit?: number; allowedHosts?: ReadonlySet<string> } = {},
 ): BoardSession[] {
   const linked = new Set(
     db
@@ -194,16 +201,20 @@ export function listBoardSessions(
   const matching = listSessions(db, {}, now)
     .filter((session) => !session.ignored && session.merged_into === null && linked.has(session.key) === (projectId !== null));
 
-  const toRow = (session: (typeof matching)[number], ended?: boolean): BoardSession => ({
-    key: session.key,
-    address: 's:' + session.short_id,
-    title: session.title || session.short_id,
-    bucket: session.bucket,
-    reason: session.bucket_reason,
-    since: ended ? (session.last_seen ?? session.status_changed_at ?? now.toISOString()) : (session.bucket_since ?? session.status_changed_at ?? session.last_seen),
-    host: session.machine?.trim() || null,
-    ...(ended ? { ended: true } : {}),
-  });
+  const toRow = (session: (typeof matching)[number], ended?: boolean): BoardSession => {
+    const rawHost = session.machine?.trim() || null;
+    const host = rawHost && (!opts.allowedHosts || opts.allowedHosts.has(rawHost)) ? rawHost : null;
+    return {
+      key: session.key,
+      address: 's:' + session.short_id,
+      title: session.title || session.short_id,
+      bucket: session.bucket,
+      reason: session.bucket_reason,
+      since: ended ? (session.last_seen ?? session.status_changed_at ?? now.toISOString()) : (session.bucket_since ?? session.status_changed_at ?? session.last_seen),
+      host,
+      ...(ended ? { ended: true } : {}),
+    };
+  };
 
   const active = matching
     .filter((session) => !(session.bucket === 'done' && session.lifecycle !== 'live'))
@@ -294,14 +305,20 @@ type ProjectRow = { id: string; title: string; stage: Stage; stage_before_park: 
  * One project as its page shows it; `null` when it does not exist or was deleted. `language` is that of the position
  * sentence. Nothing is written.
  */
-export function getProjectBoard(db: DatabaseSync, now: Date, id: string, language: Language = 'en'): ProjectBoard | null {
+export function getProjectBoard(
+  db: DatabaseSync,
+  now: Date,
+  id: string,
+  language: Language = 'en',
+  options: { allowedHosts?: ReadonlySet<string> } = {},
+): ProjectBoard | null {
   const project = db
     .prepare('SELECT id, title, stage, stage_before_park, priority, locks, template, template_remark, area, created_at FROM projects WHERE id = ? AND deleted_at IS NULL')
     .get(id) as ProjectRow | undefined;
   if (project === undefined) return null;
   const remark = project.template_remark === null ? null : (JSON.parse(project.template_remark) as TemplateRemark);
   const itemsOf = itemsByList(db.prepare(`SELECT ${ITEM_COLUMNS} FROM module_items WHERE project_id = ?`).all(id) as ItemRow[]);
-  const sessions = summarizeSessions(db, now).byProject.get(id) ?? noSessions();
+  const sessions = summarizeSessions(db, now, options).byProject.get(id) ?? noSessions();
   const lastActivityAt = later(project.created_at, sessions.last_activity_at)!;
   const lastEvent = db.prepare('SELECT recorded_at FROM events WHERE project_id = ? ORDER BY id DESC LIMIT 1').get(id) as { recorded_at: string } | undefined;
   return {

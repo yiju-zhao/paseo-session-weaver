@@ -494,7 +494,9 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
     ...inArea,
     ...(home.no_project && area === ALL_AREAS ? [home.no_project] : []),
   ]);
-  const inHosts = inArea.filter((line) => matchesHostFilter(line.hosts, selectedHosts));
+  const availableHostSet = new Set(hostOptions.map((h) => h.host));
+  const activeSelectedHosts = selectedHosts.filter((h) => availableHostSet.has(h));
+  const inHosts = inArea.filter((line) => matchesHostFilter(line.hosts, activeSelectedHosts));
   const activeTemplates = TEMPLATE_IDS
     .map((id) => ({ id, count: inHosts.filter((line) => line.template === id).length }))
     .filter((t) => t.count > 0 || template === t.id);
@@ -506,18 +508,18 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
   const focusLines = lines.filter((line) => line.tier === 'focus' && !attentionIds.has(line.project_id));
   const laterLines = lines.filter((line) => line.tier === 'later' && !attentionIds.has(line.project_id));
 
-  const hasFilter = selectedHosts.length > 0 || template !== undefined || area !== ALL_AREAS;
+  const hasFilter = activeSelectedHosts.length > 0 || template !== undefined || area !== ALL_AREAS;
   const laterPreviewCount = Math.max(6, columns * 3);
   const visibleLater = isLaterExpanded || hasFilter ? laterLines : laterLines.slice(0, laterPreviewCount);
   const hiddenLater = laterLines.length - visibleLater.length;
   const closed = home.closed.filter((line) =>
     (area === ALL_AREAS || line.area === area)
-    && matchesHostFilter(line.hosts, selectedHosts)
+    && matchesHostFilter(line.hosts, activeSelectedHosts)
     && (template === undefined || line.template === template));
   const showNoProject = home.no_project !== null
     && area === ALL_AREAS
     && template === undefined
-    && matchesHostFilter(home.no_project.hosts, selectedHosts);
+    && matchesHostFilter(home.no_project.hosts, activeSelectedHosts);
   const needsOnboarding = searched === '' && (home.sources.total === 0 || (home.lines.length === 0 && !home.no_project));
 
   const hasAreas = areaNames.length > 0;
@@ -551,7 +553,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
             ? { flex: 1, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', minWidth: 140 }
             : { flexDirection: 'row', alignItems: 'center' }}
           >
-            <HostFilterDropdown hosts={hostOptions} selected={selectedHosts} onToggle={toggleHost} onClear={clearHosts} />
+            <HostFilterDropdown hosts={hostOptions} selected={activeSelectedHosts} onToggle={toggleHost} onClear={clearHosts} />
           </View>
         )}
         {hasTemplates && (
@@ -573,7 +575,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
             columns={Math.min(columns, Math.max(1, attentionLines.length))}
             keyOf={(line) => line.project_id}
             render={(line) => (
-              <ProjectCard line={line} variant="attention" filter={template} selectedHosts={selectedHosts} />
+              <ProjectCard line={line} variant="attention" filter={template} selectedHosts={activeSelectedHosts} />
             )}
           />
         </View>
@@ -586,7 +588,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
           columns={columns}
           keyOf={(line) => line.project_id}
           render={(line) => (
-            <ProjectCard line={line} variant="focus" filter={template} selectedHosts={selectedHosts} />
+            <ProjectCard line={line} variant="focus" filter={template} selectedHosts={activeSelectedHosts} />
           )}
         />
       ) : (
@@ -604,7 +606,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
             gap={12}
             keyOf={(line) => line.project_id}
             render={(line) => (
-              <LaterCard line={line} filter={template} selectedHosts={selectedHosts} />
+              <LaterCard line={line} filter={template} selectedHosts={activeSelectedHosts} />
             )}
           />
           {hiddenLater > 0 && (
@@ -625,7 +627,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
       {showNoProject && (
         <>
           <SectionHeader title="Unassigned" note="Sessions not linked to a project" />
-          <Box><NoProjectRow sessions={home.no_project!} selectedHosts={selectedHosts} /></Box>
+          <Box><NoProjectRow sessions={home.no_project!} selectedHosts={activeSelectedHosts} /></Box>
         </>
       )}
 
@@ -635,7 +637,7 @@ function HomeBody({ home, area, setArea, areaNames, template, toggleTemplate, se
             style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 22, marginBottom: 8, alignSelf: 'flex-start' }}>
             <Txt tone="muted">{isClosedOpen ? '▾' : '▸'}</Txt><Txt isBold>Closed</Txt><Txt tone="muted">{closed.length}</Txt>
           </Pressable>
-          {isClosedOpen && <Box>{closed.map((line) => <ClosedRow key={line.project_id} line={line} selectedHosts={selectedHosts} />)}</Box>}
+          {isClosedOpen && <Box>{closed.map((line) => <ClosedRow key={line.project_id} line={line} selectedHosts={activeSelectedHosts} />)}</Box>}
         </>
       )}
     </>}

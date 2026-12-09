@@ -327,7 +327,14 @@ export const boardOverview = readContract('board.overview', z.object({ markRead:
   incomplete: z.number(),
   targets: z.record(text, z.object({ address: optionalText, project: optionalText, projectTitle: optionalText.optional(), agent: agent.nullable() })),
   at: text,
-  machines: z.object({ id: text, machine: text, state: text, last_sync: optionalText }).array(),
+  machines: z.object({
+    id: text,
+    machine: text,
+    state: text,
+    last_sync: optionalText,
+    serverId: optionalText.optional(),
+    mode: z.enum(['direct', 'client_push']).optional(),
+  }).array(),
   excluded: z.number(),
   usage: z.object({ used: z.number(), limit: z.number(), oldest: optionalText, blocked: z.boolean() }).nullable(),
 }));

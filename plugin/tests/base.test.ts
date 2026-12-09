@@ -901,3 +901,59 @@ test('base.session-map surfaces live weaving status (weaving, queued, failed, pa
   activity = { ...baseActivity };
   expect((await readMap('s:unloaded1')).weaving).toEqual({ state: 'unloaded' });
 });
+
+test('Paseo mode hides disconnected/legacy hosts from Home, Project, and Overview while including connected Client Mode push hosts with real last_sync.', async () => {
+  const nowIso = center.now.toISOString();
+  const staleIso = new Date(center.now.getTime() - 24 * 3600_000).toISOString();
+  // Online direct Paseo source (`OTHER_SOURCE` -> machine 'gx10-090e', serverId = remote).
+  center.db.prepare("UPDATE ingest_sources SET collector_heartbeat=?, last_snapshot_at=?, daemon_status='connected' WHERE source_id=?").run(nowIso, nowIso, OTHER_SOURCE);
+  // Connected Client Mode push Paseo source (not in selectedHosts, still actively pushing).
+  center.db.prepare(
+    "INSERT INTO ingest_sources(source_id, kind, machine, server_id, collector_heartbeat, last_snapshot_at, daemon_status) VALUES ('paseo-mbp', 'paseo', 'eason-mbp', 'srv_mbp', ?, ?, 'connected')",
+  ).run(nowIso, nowIso);
+  // Disconnected Paseo host + legacy herdr host sitting in SQLite.
+  center.db.prepare(
+    "INSERT INTO ingest_sources(source_id, kind, machine, server_id, collector_heartbeat, last_snapshot_at, daemon_status) VALUES ('paseo-old', 'paseo', 'gx10-c757', 'srv_old', ?, ?, 'connected')",
+  ).run(staleIso, staleIso);
+  center.db.prepare(
+    "INSERT INTO ingest_sources(source_id, kind, machine, collector_heartbeat, last_snapshot_at) VALUES ('herdr:laptop', 'herdr', 'laptop', ?, ?)",
+  ).run(staleIso, staleIso);
+
+  center.db.prepare("INSERT INTO sessions(key, machine, title, lifecycle, last_seen) VALUES ('claude:mbp1', 'eason-mbp', 'MBP session', 'live', ?)").run(nowIso);
+  center.db.prepare("INSERT INTO sessions(key, machine, title, lifecycle, last_seen) VALUES ('claude:old1', 'gx10-c757', 'Disconnected host session', 'ended', ?)").run(staleIso);
+  center.db.prepare("INSERT INTO sessions(key, machine, title, lifecycle, last_seen) VALUES ('claude:herdr1', 'laptop', 'Legacy herdr session', 'ended', ?)").run(staleIso);
+  user('link_session', { project, session: 'claude:mbp1' });
+  user('link_session', { project, session: 'claude:old1' });
+  user('link_session', { project, session: 'claude:herdr1' });
+
+  const paseoHandle = vi.fn();
+  const paseoConfig = { ...config, paseoHostSelection: () => ({ selected: [remote], total: 1 }) };
+  registerBase({ handle: paseoHandle }, {
+    center: async () => ({ db: center.db, feed, sources: { config: paseoConfig, startedAt: center.now } }),
+    writer: async () => ({ db: center.db, deps, scheduler }),
+    now: () => center.now,
+    whenReady: () => () => {},
+  });
+  const callPaseo = async (name: string, input: object = {}) => {
+    const fullName = name.startsWith('board.') ? name : 'base.' + name;
+    const [contract, invoke] = paseoHandle.mock.calls.find(([rpc]) => rpc.name === fullName)!;
+    return contract.output.parse(await invoke(contract.input.parse(input)));
+  };
+
+  const home = (await callPaseo('home', { language: 'en' })).value;
+  expect(home.lines.find((l: { project_id: string }) => l.project_id === project)?.hosts).toEqual(['eason-mbp', 'gx10-090e']);
+
+  const board = (await callPaseo('project', { id: project, language: 'en' })).value;
+  expect(board.hosts).toEqual(['eason-mbp', 'gx10-090e']);
+
+  const sessions = (await callPaseo('sessions', { project, include_recent: true })).value as Array<{ title: string; host: string | null }>;
+  expect(sessions.find((s) => s.title === 'MBP session')?.host).toBe('eason-mbp');
+  expect(sessions.find((s) => s.title === 'Disconnected host session')?.host).toBeNull();
+  expect(sessions.find((s) => s.title === 'Legacy herdr session')?.host).toBeNull();
+
+  const overview = (await callPaseo('board.overview', {})).value;
+  expect(overview.machines).toEqual([
+    expect.objectContaining({ id: OTHER_SOURCE, machine: 'gx10-090e', state: 'ok', last_sync: nowIso, serverId: remote, mode: 'direct' }),
+    expect.objectContaining({ id: 'paseo-mbp', machine: 'eason-mbp', state: 'ok', last_sync: nowIso, serverId: 'srv_mbp', mode: 'client_push' }),
+  ]);
+});

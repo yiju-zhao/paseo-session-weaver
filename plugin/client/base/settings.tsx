@@ -6,7 +6,7 @@ import { Text, TextInput, View } from 'react-native';
 
 import { localTime } from '../../../src/shared/board-time.ts';
 import { baseAreas, baseAreasWrite, baseChanges, baseMapQueue, boardSessionMaps } from '../../shared/base.ts';
-import { BASE_QUERY_PREFIX, queryKeys } from '../center-state.ts';
+import { queryKeys } from '../center-state.ts';
 import { SettingsAction, SettingsBadge, SettingsButton, SettingsField, SettingsRow, SettingsSection, SettingsSegments, type SettingsTone, useSettingsLook } from '../settings-look.tsx';
 import { hostColor } from './host-model.ts';
 
@@ -264,15 +264,58 @@ export function formatPauseCause(reason: string | null | undefined): string | nu
   return trimmed.replace(/[，,]\s*\d{4}-\d{2}-\d{2}T[\d:]+Z\s*恢复$/, '').trim() || null;
 }
 
-function buildCountsLabel(counts: MapQueueData): string {
+/** Computes connected-only queue totals when `byHost` contains offline/legacy rows alongside online Paseo hosts. */
+function effectiveQueueStats(counts: MapQueueData): {
+  mapped: number;
+  total: number;
+  due: number;
+  stopped: number;
+  unmapped: number;
+  onlineHosts: readonly MapQueueHostProgressData[];
+} {
   const p = counts.progress;
-  if (p && p.total > 0) {
-    return counts.stopped > 0 ? `${p.mapped} / ${p.total} · ${counts.stopped} stopped` : `${p.mapped} / ${p.total}`;
+  const byHost = p?.byHost;
+  if (!p || !byHost || byHost.length === 0) {
+    return {
+      mapped: p?.mapped ?? 0,
+      total: p?.total ?? 0,
+      due: counts.due,
+      stopped: counts.stopped,
+      unmapped: counts.unmapped,
+      onlineHosts: [],
+    };
+  }
+  const onlineHosts = byHost.filter((h) => h.online !== false);
+  const hasOffline = onlineHosts.length < byHost.length;
+  if (!hasOffline) {
+    return {
+      mapped: p.mapped,
+      total: p.total,
+      due: counts.due,
+      stopped: counts.stopped,
+      unmapped: counts.unmapped,
+      onlineHosts,
+    };
+  }
+  return {
+    mapped: onlineHosts.reduce((sum, h) => sum + h.mapped, 0),
+    total: onlineHosts.reduce((sum, h) => sum + h.total, 0),
+    due: onlineHosts.reduce((sum, h) => sum + h.due, 0),
+    stopped: onlineHosts.reduce((sum, h) => sum + h.stopped, 0),
+    unmapped: onlineHosts.reduce((sum, h) => sum + h.unmapped, 0),
+    onlineHosts,
+  };
+}
+
+function buildCountsLabel(counts: MapQueueData): string {
+  const stats = effectiveQueueStats(counts);
+  if (counts.progress && stats.total > 0) {
+    return stats.stopped > 0 ? `${stats.mapped} / ${stats.total} · ${stats.stopped} stopped` : `${stats.mapped} / ${stats.total}`;
   }
   const parts: string[] = [];
-  if (counts.due > 0) parts.push(`${counts.due} queued`);
-  if (counts.unmapped > 0) parts.push(`${counts.unmapped} unmapped`);
-  if (counts.stopped > 0) parts.push(`${counts.stopped} stopped`);
+  if (stats.due > 0) parts.push(`${stats.due} queued`);
+  if (stats.unmapped > 0) parts.push(`${stats.unmapped} unmapped`);
+  if (stats.stopped > 0) parts.push(`${stats.stopped} stopped`);
   if (parts.length === 0) return 'No sessions yet';
   return parts.join(' · ');
 }
@@ -282,36 +325,37 @@ function buildCountsLabel(counts: MapQueueData): string {
  * plain-language status using "Weaving context / memory", weaving mode, and polling flag) for Settings → Projects.
  */
 export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQueueSummary {
-  const allCaughtUp = counts.due === 0 && counts.stopped === 0 && counts.unmapped === 0;
+  const stats = effectiveQueueStats(counts);
+  const allCaughtUp = stats.due === 0 && stats.stopped === 0 && stats.unmapped === 0;
   const countsLabel = buildCountsLabel(counts);
   const p = counts.progress;
 
   if (!p) {
     const badge: MapQueueSummary['badge'] = allCaughtUp
       ? { label: 'Memory woven', tone: 'success' }
-      : counts.stopped > 0
-        ? { label: `${counts.stopped} stopped`, tone: 'warning' }
-        : { label: `${counts.due} queued`, tone: 'accent' };
+      : stats.stopped > 0
+        ? { label: `${stats.stopped} stopped`, tone: 'warning' }
+        : { label: `${stats.due} queued`, tone: 'accent' };
     return {
       badge,
       percent: null,
       countsLabel,
       statusLine: allCaughtUp ? 'All sessions woven into memory & maps.' : 'Weaving context automatically in the background.',
-      statusTone: allCaughtUp ? 'success' : counts.due > 0 ? 'accent' : 'muted',
+      statusTone: allCaughtUp ? 'success' : stats.due > 0 ? 'accent' : 'muted',
       weavingMode: 'auto',
       isCoolingDown: false,
-      shouldPoll: counts.due > 0,
+      shouldPoll: stats.due > 0,
     };
   }
 
   const mode: WeavingMode = p.weavingMode ?? 'auto';
-  const percent = p.total > 0 ? Math.min(100, Math.floor((100 * p.mapped) / p.total)) : null;
+  const percent = stats.total > 0 ? Math.min(100, Math.floor((100 * stats.mapped) / stats.total)) : null;
   const runnableDue = p.dueLive + p.dueBackfill;
   const warning = !p.pausedUntil && p.lastError ? p.lastError : undefined;
 
   if (!p.enabled) {
     return {
-      badge: counts.due > 0 ? { label: percent !== null ? `${percent}% woven` : 'Model off', tone: 'warning' } : { label: 'Model off', tone: 'muted' },
+      badge: stats.due > 0 ? { label: percent !== null ? `${percent}% woven` : 'Model off', tone: 'warning' } : { label: 'Model off', tone: 'muted' },
       percent,
       countsLabel,
       statusLine: 'Enable an analysis provider in Models to start weaving context.',
@@ -351,7 +395,7 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
     };
   }
 
-  const activeTarget = p.activeHost && (p.byHost?.length ?? 0) > 1
+  const activeTarget = p.activeHost && stats.onlineHosts.length > 1
     ? [p.activeHost, p.activeLabel].filter(Boolean).join(' · ')
     : p.activeLabel;
 
@@ -391,8 +435,8 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
         badge: { label: 'Memory woven', tone: 'success' },
         percent,
         countsLabel,
-        statusLine: p.total > 0
-          ? `All ${p.mapped} sessions woven · On-demand mode skips idle background calls.`
+        statusLine: stats.total > 0
+          ? `All ${stats.mapped} sessions woven · On-demand mode skips idle background calls.`
           : 'On-demand mode · Open any chat’s Map to weave it.',
         statusTone: 'success',
         weavingMode: mode,
@@ -418,7 +462,7 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
       badge: { label: 'Memory woven', tone: 'success' },
       percent,
       countsLabel,
-      statusLine: p.total > 0 ? `All ${p.mapped} sessions woven into memory & maps.` : 'No sessions with turns yet.',
+      statusLine: stats.total > 0 ? `All ${stats.mapped} sessions woven into memory & maps.` : 'No sessions with turns yet.',
       statusTone: 'success',
       weavingMode: mode,
       isCoolingDown: false,
@@ -426,17 +470,17 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
     };
   }
 
-  const pausedHosts = (p.byHost ?? []).filter((h) => h.paused);
-  const unpausedUnmapped = p.byHost
-    ? p.byHost.reduce((sum, h) => sum + (h.paused ? 0 : h.unmapped), 0)
-    : counts.unmapped;
+  const pausedHosts = stats.onlineHosts.filter((h) => h.paused);
+  const unpausedUnmapped = stats.onlineHosts.length > 0
+    ? stats.onlineHosts.reduce((sum, h) => sum + (h.paused ? 0 : h.unmapped), 0)
+    : stats.unmapped;
 
-  if (runnableDue === 0 && counts.stopped > 0) {
+  if (runnableDue === 0 && stats.stopped > 0) {
     return {
-      badge: { label: `${counts.stopped} stopped`, tone: 'warning' },
+      badge: { label: `${stats.stopped} stopped`, tone: 'warning' },
       percent,
       countsLabel,
-      statusLine: `${plural(counts.stopped, 'map', 'maps')} stopped after repeated failures. Click Retry below.`,
+      statusLine: `${plural(stats.stopped, 'map', 'maps')} stopped after repeated failures. Click Retry below.`,
       statusTone: 'warning',
       weavingMode: mode,
       isCoolingDown: false,
@@ -450,7 +494,7 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
       badge: { label: percent !== null ? `${percent}% woven` : 'Device paused', tone: 'muted' },
       percent,
       countsLabel,
-      statusLine: `Remaining sessions belong to ${plural(pausedHosts.length, 'paused device', 'paused devices')} · Resume a device below to weave them.`,
+      statusLine: `Remaining sessions belong to ${plural(pausedHosts.length, 'paused host', 'paused hosts')} · Resume it under Sources to weave them.`,
       statusTone: 'muted',
       weavingMode: mode,
       isCoolingDown: false,
@@ -476,9 +520,9 @@ export function summarizeMapQueue(counts: MapQueueData, now = new Date()): MapQu
   const aheadTotal = p.dueLive > 0
     ? p.aheadReviews + p.aheadCurates + p.aheadRealtimeDigests
     : p.aheadReviews + p.aheadCurates + p.aheadRealtimeDigests + p.aheadModules;
-  const badge: MapQueueSummary['badge'] = counts.stopped > 0
-    ? { label: `${counts.stopped} stopped`, tone: 'warning' }
-    : { label: percent !== null ? `Weaving · ${percent}%` : `${counts.due} queued`, tone: 'accent' };
+  const badge: MapQueueSummary['badge'] = stats.stopped > 0
+    ? { label: `${stats.stopped} stopped`, tone: 'warning' }
+    : { label: percent !== null ? `Weaving · ${percent}%` : `${stats.due} queued`, tone: 'accent' };
   const prioritize = 'Open any chat’s Map to prioritize it.';
   const statusLine = aheadTotal > 0
     ? `Weaving context (${plural(aheadTotal, 'earlier task', 'earlier tasks')} ahead) · ${prioritize}`
@@ -509,20 +553,12 @@ export function isCurrentDeviceHost(
   return false;
 }
 
-/** Context weaving & Session Map controls: Auto / On-demand / Paused modes, Resume now, Weave now, and Retry. */
-export function SessionMapSettings({
-  hostId,
-  readOnly = false,
-  currentHostLabel,
-  currentHostId,
-  remoteUrl,
-}: {
-  hostId: string;
-  readOnly?: boolean;
-  currentHostLabel?: string | null;
-  currentHostId?: string | null;
-  remoteUrl?: string;
-}): ReactElement {
+/**
+ * Context weaving & Session Map rules for Settings → Projects:
+ * global coverage bar, Auto / On-demand / Paused mode, Map language, Resume now, Weave now, and Retry.
+ * Connected hosts and per-host controls live exclusively under Settings → Sources.
+ */
+export function SessionMapSettings({ hostId }: { hostId: string }): ReactElement {
   const { colors, compact, font } = useSettingsLook();
   const readQueue = useRpc(baseMapQueue);
   const sessionMaps = useRpc(boardSessionMaps);
@@ -543,8 +579,6 @@ export function SessionMapSettings({
     if (change === 'ready' || change.home || change.sessions.length > 0) void queue.refetch();
   });
   const [done, setDone] = useState('');
-  const [showOfflineHosts, setShowOfflineHosts] = useState(false);
-  const [confirmPurgeHost, setConfirmPurgeHost] = useState<string | null>(null);
   const syncCounts = ({ due, stopped, unmapped, weavingMode, mapLanguage }: { due: number; stopped: number; unmapped: number; weavingMode?: WeavingMode; mapLanguage?: MapLanguage }) => {
     cache.setQueryData(key, (prev: RpcOutput<typeof baseMapQueue> | undefined) => {
       const prevProgress = prev && 'value' in prev ? prev.value.progress : undefined;
@@ -601,23 +635,6 @@ export function SessionMapSettings({
       setDone('Resumed context weaving.');
     },
   });
-  const setHostPaused = useMutation({
-    mutationFn: ({ host, paused }: { host: string; paused: boolean }) =>
-      sessionMaps({ action: 'set_host_paused', host, paused }),
-    onSuccess({ changed: _changed, ...rest }, variables) {
-      syncCounts(rest);
-      setDone(variables.paused ? `Paused weaving for ${variables.host}.` : `Resumed weaving for ${variables.host}.`);
-    },
-  });
-  const purgeOfflineHost = useMutation({
-    mutationFn: (host: string) => sessionMaps({ action: 'purge_offline_host', host }),
-    onSuccess({ changed: _changed, ...rest }, host) {
-      setConfirmPurgeHost(null);
-      syncCounts(rest);
-      void cache.invalidateQueries({ queryKey: [BASE_QUERY_PREFIX, hostId] });
-      setDone(`Removed local data for ${host}.`);
-    },
-  });
 
   const counts = queue.data && 'value' in queue.data ? queue.data.value : undefined;
   const summary = counts ? summarizeMapQueue(counts) : undefined;
@@ -631,7 +648,7 @@ export function SessionMapSettings({
       }[summary.statusTone]
     : colors.foregroundMuted;
   const trailing = summary ? <SettingsBadge dot tone={summary.badge.tone} label={summary.badge.label} /> : undefined;
-  const busy = backfill.isPending || retry.isPending || setMode.isPending || setLanguage.isPending || resume.isPending || setHostPaused.isPending || purgeOfflineHost.isPending;
+  const busy = backfill.isPending || retry.isPending || setMode.isPending || setLanguage.isPending || resume.isPending;
   const errorText = queue.isError
     ? queue.error.message
     : backfill.isError
@@ -644,39 +661,25 @@ export function SessionMapSettings({
             ? setLanguage.error.message
             : resume.isError
               ? resume.error.message
-              : setHostPaused.isError
-                ? setHostPaused.error.message
-                : purgeOfflineHost.isError
-                  ? purgeOfflineHost.error.message
-                  : undefined;
+              : undefined;
   const activeMode = summary?.weavingMode ?? 'auto';
   const activeModeMeta = WEAVING_MODE_OPTIONS.find(m => m.id === activeMode) ?? WEAVING_MODE_OPTIONS[0];
   const activeLanguage: MapLanguage = counts?.progress?.mapLanguage ?? 'auto';
   const activeLanguageMeta = MAP_LANGUAGE_OPTIONS.find(l => l.id === activeLanguage) ?? MAP_LANGUAGE_OPTIONS[0];
-  const rawByHost = counts?.progress?.byHost;
-  const unpausedUnmapped = rawByHost
-    ? rawByHost.reduce((sum, h) => sum + (h.paused ? 0 : h.unmapped), 0)
+  const byHost = counts?.progress?.byHost;
+  const hasByHost = Boolean(byHost && byHost.length > 0);
+  const onlineByHost = (byHost ?? []).filter((h) => h.online !== false);
+  const unpausedUnmapped = hasByHost
+    ? onlineByHost.reduce((sum, h) => sum + (h.paused ? 0 : h.unmapped), 0)
     : (counts?.unmapped ?? 0);
-  const unpausedDue = rawByHost
-    ? rawByHost.reduce((sum, h) => sum + (h.paused ? 0 : Math.max(0, h.due - h.stopped)), 0)
+  const unpausedDue = hasByHost
+    ? onlineByHost.reduce((sum, h) => sum + (h.paused ? 0 : Math.max(0, h.due - h.stopped)), 0)
     : (counts?.due ?? 0);
+  const stoppedConnected = hasByHost
+    ? onlineByHost.reduce((sum, h) => sum + h.stopped, 0)
+    : (counts?.stopped ?? 0);
   const canWeaveNow = counts !== undefined && (unpausedUnmapped > 0 || (activeMode === 'on_demand' && unpausedDue > 0));
   const pendingWeaveCount = Math.max(1, unpausedUnmapped || unpausedDue);
-  const hostBreakdown = (rawByHost ?? []).map((row) =>
-    summarizeHostProgress(row, counts?.progress?.activeHost, counts?.progress?.activeKind ?? null),
-  );
-  const { online: onlineHosts, offline: offlineHosts } = partitionHostProgress(hostBreakdown);
-  const hostToneColor = (tone: SettingsTone) => ({
-    muted: colors.foregroundMuted,
-    accent: colors.accent,
-    success: colors.statusSuccess,
-    warning: colors.statusWarning,
-    danger: colors.statusDanger,
-  }[tone]);
-
-  const deviceCountSummary = offlineHosts.length > 0
-    ? `${onlineHosts.length} connected · ${offlineHosts.length} offline`
-    : `${onlineHosts.length} connected`;
 
   return <SettingsSection title="Context weaving & maps" trailing={trailing}>
     {queue.data && 'reason' in queue.data ? (
@@ -718,269 +721,70 @@ export function SessionMapSettings({
       </View>
     )}
 
-    {hostBreakdown.length > 0 && (
-      <View style={{
-        paddingHorizontal: 16,
-        paddingVertical: compact ? 11 : 14,
-        borderBottomWidth: 1,
-        borderColor: colors.border,
-        gap: 10,
-      }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <Text style={{ ...font(-1), fontWeight: '500', color: colors.foregroundMuted }}>By device</Text>
-          <Text style={{ ...font(-2), color: colors.foregroundMuted, fontVariant: ['tabular-nums'] }}>
-            {deviceCountSummary}
-          </Text>
-        </View>
-
-        {onlineHosts.length === 0 ? (
-          <Text style={{ ...font(-2), color: colors.foregroundMuted }}>No devices currently connected.</Text>
-        ) : (
-          <View style={{ gap: 10 }}>
-            {onlineHosts.map((item) => {
-              const isCurrent = isCurrentDeviceHost(item.host, currentHostLabel, currentHostId);
-              const canToggleHost = !readOnly || isCurrent;
-              const togglingThis = setHostPaused.isPending && setHostPaused.variables?.host === item.host;
-              return (
-                <View key={item.host} style={{ gap: 4, minWidth: 0 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0 }}>
-                      <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: item.paused ? colors.foregroundMuted : item.color, flexShrink: 0 }} />
-                      <Text numberOfLines={1} style={{ ...font(-1), fontWeight: '500', color: colors.foreground, flexShrink: 1 }}>
-                        {item.host}
-                      </Text>
-                      {isCurrent && <SettingsBadge tone="accent" label="This device" />}
-                      {item.paused && <SettingsBadge tone="muted" label="Paused" />}
-                    </View>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                      <Text style={{ ...font(-2), color: colors.foregroundMuted, fontVariant: ['tabular-nums'] }}>
-                        {item.countsLabel}
-                      </Text>
-                      {canToggleHost && (
-                        <SettingsButton
-                          size="compact"
-                          variant={item.paused ? 'accent' : 'default'}
-                          label={togglingThis ? (item.paused ? 'Resuming…' : 'Pausing…') : item.paused ? 'Resume' : 'Pause'}
-                          accessibilityLabel={`${item.paused ? 'Resume' : 'Pause'} weaving for ${item.host}`}
-                          disabled={busy}
-                          onPress={() => setHostPaused.mutate({ host: item.host, paused: !item.paused })}
-                        />
-                      )}
-                    </View>
-                  </View>
-                  {item.percent !== null && (
-                    <View
-                      accessibilityRole="progressbar"
-                      accessibilityLabel={`${item.host} session weaving progress`}
-                      accessibilityValue={{ min: 0, max: 100, now: item.percent }}
-                      style={{ width: '100%', height: 4, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.surface2 }}
-                    >
-                      <View style={{
-                        width: `${item.percent}%`,
-                        height: 4,
-                        borderRadius: 2,
-                        backgroundColor: item.paused
-                          ? colors.foregroundMuted
-                          : item.percent === 100
-                            ? colors.statusSuccess
-                            : item.tone === 'warning'
-                              ? colors.statusWarning
-                              : item.color,
-                      }} />
-                    </View>
-                  )}
-                  <Text style={{ ...font(-2), color: hostToneColor(item.tone) }}>{item.detail}</Text>
-                </View>
-              );
-            })}
-          </View>
-        )}
-
-        {offlineHosts.length > 0 && (
-          <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 10, gap: 10 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <Text style={{ ...font(-2), fontWeight: '500', color: colors.foregroundMuted }}>
-                {`Offline & legacy (${offlineHosts.length})`}
-              </Text>
-              <SettingsButton
-                size="compact"
-                label={showOfflineHosts ? 'Hide' : 'Show'}
-                accessibilityLabel={showOfflineHosts ? 'Hide offline and legacy devices' : 'Show offline and legacy devices'}
-                expanded={showOfflineHosts}
-                onPress={() => {
-                  setShowOfflineHosts((prev) => !prev);
-                  setConfirmPurgeHost(null);
-                }}
-              />
-            </View>
-
-            {showOfflineHosts && (
-              <View style={{ gap: 10 }}>
-                <Text style={{ ...font(-2), color: colors.foregroundMuted }}>
-                  {readOnly
-                    ? 'Disconnected historical devices stored on the Host Mode center.'
-                    : 'Disconnected historical devices. Removing one clears its local sessions, turns, digests, and maps while keeping projects intact.'}
-                </Text>
-                {offlineHosts.map((item) => {
-                  const confirming = !readOnly && confirmPurgeHost === item.host;
-                  const purgingThis = purgeOfflineHost.isPending && purgeOfflineHost.variables === item.host;
-                  return (
-                    <View key={item.host} style={{ gap: 5, minWidth: 0 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0 }}>
-                          <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.foregroundMuted, opacity: 0.65, flexShrink: 0 }} />
-                          <Text numberOfLines={1} style={{ ...font(-1), fontWeight: '500', color: colors.foregroundMuted, flexShrink: 1 }}>
-                            {item.host}
-                          </Text>
-                          <SettingsBadge tone="muted" label="Offline" />
-                        </View>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                          <Text style={{ ...font(-2), color: colors.foregroundMuted, fontVariant: ['tabular-nums'] }}>
-                            {item.countsLabel}
-                          </Text>
-                          {!readOnly && !confirming && (
-                            <SettingsButton
-                              size="compact"
-                              variant="danger"
-                              label="Remove"
-                              accessibilityLabel={`Remove offline data for ${item.host}`}
-                              disabled={busy}
-                              onPress={() => setConfirmPurgeHost(item.host)}
-                            />
-                          )}
-                        </View>
-                      </View>
-                      {item.percent !== null && (
-                        <View
-                          accessibilityRole="progressbar"
-                          accessibilityLabel={`${item.host} session weaving progress`}
-                          accessibilityValue={{ min: 0, max: 100, now: item.percent }}
-                          style={{ width: '100%', height: 4, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.surface2 }}
-                        >
-                          <View style={{
-                            width: `${item.percent}%`,
-                            height: 4,
-                            borderRadius: 2,
-                            backgroundColor: colors.foregroundMuted,
-                            opacity: 0.5,
-                          }} />
-                        </View>
-                      )}
-                      <Text style={{ ...font(-2), color: hostToneColor(item.tone) }}>{item.detail}</Text>
-                      {confirming && (
-                        <View style={{
-                          marginTop: 2,
-                          padding: 10,
-                          borderRadius: 8,
-                          borderWidth: 1,
-                          borderColor: colors.statusDanger,
-                          backgroundColor: colors.surface0,
-                          gap: 8,
-                        }}>
-                          <Text style={{ ...font(-2), color: colors.foreground }}>
-                            {`Delete all local sessions, turns, digests, and maps for "${item.host}"? Projects stay intact.`}
-                          </Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                            <SettingsButton
-                              size="compact"
-                              variant="danger"
-                              label={purgingThis ? 'Removing…' : 'Delete data'}
-                              accessibilityLabel={`Confirm deleting local data for ${item.host}`}
-                              disabled={busy}
-                              onPress={() => purgeOfflineHost.mutate(item.host)}
-                            />
-                            <SettingsButton
-                              size="compact"
-                              label="Cancel"
-                              disabled={busy}
-                              onPress={() => setConfirmPurgeHost(null)}
-                            />
-                          </View>
-                        </View>
-                      )}
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </View>
-        )}
-      </View>
+    {counts?.progress && (
+      <SettingsSegments
+        label="Weaving mode"
+        hint={activeModeMeta.hint}
+        options={WEAVING_MODE_OPTIONS}
+        value={activeMode}
+        disabled={busy}
+        onChange={(mode) => setMode.mutate(mode)}
+      />
     )}
 
-    {readOnly ? (
-      <SettingsRow
-        label="Managed on Host Mode center"
-        hint={remoteUrl
-          ? `Global weaving mode, Map language, Areas, offline cleanup, and analysis models are configured on ${remoteUrl}. You can still pause or resume this device above.`
-          : 'Global weaving mode, Map language, Areas, offline cleanup, and analysis models are configured on your Host Mode center. You can still pause or resume this device above.'}
+    {counts?.progress && (
+      <SettingsSegments
+        label="Map language"
+        hint={activeLanguageMeta.hint}
+        options={MAP_LANGUAGE_OPTIONS}
+        value={activeLanguage}
+        disabled={busy}
+        onChange={(language) => setLanguage.mutate(language)}
       />
-    ) : <>
-      {counts?.progress && (
-        <SettingsSegments
-          label="Weaving mode"
-          hint={activeModeMeta.hint}
-          options={WEAVING_MODE_OPTIONS}
-          value={activeMode}
+    )}
+
+    {summary?.isCoolingDown && (
+      <SettingsRow
+        label="Provider cooldown active"
+        hint="Skip the wait window and attempt weaving immediately."
+      >
+        <SettingsButton
+          label={resume.isPending ? 'Resuming…' : 'Resume now'}
+          variant="accent"
           disabled={busy}
-          onChange={(mode) => setMode.mutate(mode)}
+          onPress={() => resume.mutate()}
         />
-      )}
+      </SettingsRow>
+    )}
 
-      {counts?.progress && (
-        <SettingsSegments
-          label="Map language"
-          hint={activeLanguageMeta.hint}
-          options={MAP_LANGUAGE_OPTIONS}
-          value={activeLanguage}
+    {activeMode === 'paused' && counts?.progress?.enabled && (
+      <SettingsRow
+        label="Weaving is paused"
+        hint="Resume automatic weaving or switch to On-demand above."
+      >
+        <SettingsButton
+          label={resume.isPending ? 'Resuming…' : 'Resume weaving'}
+          variant="accent"
           disabled={busy}
-          onChange={(language) => setLanguage.mutate(language)}
+          onPress={() => resume.mutate()}
         />
-      )}
+      </SettingsRow>
+    )}
 
-      {summary?.isCoolingDown && (
-        <SettingsRow
-          label="Provider cooldown active"
-          hint="Skip the wait window and attempt weaving immediately."
-        >
-          <SettingsButton
-            label={resume.isPending ? 'Resuming…' : 'Resume now'}
-            variant="accent"
-            disabled={busy}
-            onPress={() => resume.mutate()}
-          />
-        </SettingsRow>
-      )}
+    {canWeaveNow && activeMode !== 'paused' && (
+      <SettingsAction
+        label={unpausedUnmapped === 1 ? 'Weave remaining session' : unpausedUnmapped > 1 ? `Weave ${unpausedUnmapped} unmapped sessions` : `Weave ${unpausedDue} queued session${unpausedDue === 1 ? '' : 's'}`}
+        actionLabel={backfill.isPending ? 'Weaving…' : 'Weave now'}
+        disabled={busy}
+        hint="Weaves pending sessions from active connected hosts into Session Maps now without waiting for background backfill."
+        onPress={() => backfill.mutate(Math.min(pendingWeaveCount, MAX_BACKFILL_LIMIT))}
+      />
+    )}
 
-      {activeMode === 'paused' && counts?.progress?.enabled && (
-        <SettingsRow
-          label="Weaving is paused"
-          hint="Resume automatic weaving or switch to On-demand above."
-        >
-          <SettingsButton
-            label={resume.isPending ? 'Resuming…' : 'Resume weaving'}
-            variant="accent"
-            disabled={busy}
-            onPress={() => resume.mutate()}
-          />
-        </SettingsRow>
-      )}
-
-      {canWeaveNow && activeMode !== 'paused' && (
-        <SettingsAction
-          label={unpausedUnmapped === 1 ? 'Weave remaining session' : unpausedUnmapped > 1 ? `Weave ${unpausedUnmapped} unmapped sessions` : `Weave ${unpausedDue} queued session${unpausedDue === 1 ? '' : 's'}`}
-          actionLabel={backfill.isPending ? 'Weaving…' : 'Weave now'}
-          disabled={busy}
-          hint="Weaves pending sessions from unpaused devices into Session Maps now without waiting for background backfill."
-          onPress={() => backfill.mutate(Math.min(pendingWeaveCount, MAX_BACKFILL_LIMIT))}
-        />
-      )}
-
-      {counts !== undefined && counts.stopped > 0 && (
-        <SettingsAction label="Retry stopped maps" actionLabel={retry.isPending ? 'Retrying…' : 'Retry'} disabled={busy}
-          hint="Maps that repeatedly fail pause until the session's next digest. Retry gives every stopped map another round now."
-          onPress={() => retry.mutate()} />
-      )}
-    </>}
+    {stoppedConnected > 0 && (
+      <SettingsAction label="Retry stopped maps" actionLabel={retry.isPending ? 'Retrying…' : 'Retry'} disabled={busy}
+        hint="Maps that repeatedly fail pause until the session's next digest. Retry gives every stopped map another round now."
+        onPress={() => retry.mutate()} />
+    )}
   </SettingsSection>;
 }

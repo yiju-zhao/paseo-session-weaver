@@ -74,7 +74,13 @@ function priorityRank(priority: Priority | null): number {
 const STAND_IN: Record<Language, { now: string; next: string }> = { en: { now: 'Now: ', next: 'Next: ' }, zh: { now: '正在做：', next: '下一步：' } };
 
 /** Every live project of the area (all areas without one) with what its line and the briefing are built from. */
-function survey(db: DatabaseSync, now: Date, area: string | undefined, language: Language): { projects: Surveyed[]; unlinked: SessionSummary } {
+function survey(
+  db: DatabaseSync,
+  now: Date,
+  area: string | undefined,
+  language: Language,
+  options: { allowedHosts?: ReadonlySet<string> } = {},
+): { projects: Surveyed[]; unlinked: SessionSummary } {
   const projects = db
     .prepare(
       // The newest event by id is the last recorded one, and finding it reads one row per project, not every event.
@@ -89,7 +95,7 @@ function survey(db: DatabaseSync, now: Date, area: string | undefined, language:
       changed: string | null; ended: string | null;
     }>;
   const rowsOf = Map.groupBy(db.prepare(`SELECT ${ITEM_COLUMNS} FROM module_items`).all() as ItemRow[], (row) => row.project_id);
-  const { byProject, unlinked } = summarizeSessions(db, now);
+  const { byProject, unlinked } = summarizeSessions(db, now, options);
 
   return {
     unlinked,
@@ -135,8 +141,14 @@ function survey(db: DatabaseSync, now: Date, area: string | undefined, language:
  * The home page: one line per open project, the sessions of no project, and how many projects are closed. `language`
  * is that of the position sentences. Nothing is written.
  */
-export function homeLines(db: DatabaseSync, now: Date, scope: { area?: string }, language: Language = 'en'): HomeLines {
-  const { projects, unlinked } = survey(db, now, scope.area, language);
+export function homeLines(
+  db: DatabaseSync,
+  now: Date,
+  scope: { area?: string },
+  language: Language = 'en',
+  options: { allowedHosts?: ReadonlySet<string> } = {},
+): HomeLines {
+  const { projects, unlinked } = survey(db, now, scope.area, language, options);
   return {
     lines: projects
       .filter((project) => !project.isClosed)

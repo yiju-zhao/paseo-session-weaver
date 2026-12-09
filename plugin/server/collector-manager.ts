@@ -510,6 +510,7 @@ export class CollectorManager {
     for (const id of [...this.workers.keys()]) {
       if (!this.isSelected(id)) {
         await this.stopWorker(id);
+        localCenter.db.prepare("UPDATE ingest_sources SET daemon_status = 'disconnected' WHERE kind = 'paseo' AND server_id = ?").run(id);
       }
     }
     if (this.isAborted(gen)) return;
@@ -533,6 +534,7 @@ export class CollectorManager {
     await Promise.all(selectedIds.map(async (id) => {
       if (this.workers.has(id) && !online.has(id)) {
         await this.stopWorker(id);
+        localCenter.db.prepare("UPDATE ingest_sources SET daemon_status = 'disconnected' WHERE kind = 'paseo' AND server_id = ?").run(id);
       }
       if (this.workers.has(id) || !this.isSelected(id) || this.isAborted(gen)) return;
       const host = [hosts.self, ...hosts.hosts].find((entry) => entry.serverId === id);

@@ -1,62 +1,26 @@
 import { Platform, Text, View, type TextStyle } from 'react-native';
 import { useEffect, useRef, useState } from 'react';
-import type { PluginTheme, RpcOutput } from '@getpaseo/plugin';
-import { useHosts, usePaseo, useSettings, useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
-import { SettingsAction, SettingsBadge, SettingsButton, SettingsInput, SettingsRow, SettingsSection, SettingsSwitch, useSettingsLook } from './settings-look.tsx';
+import { useHosts, usePaseo, useSettings, useRpc, useSubscription, type PluginSurfaceProps } from '@getpaseo/plugin/client';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { SettingsAction, SettingsBadge, SettingsButton, SettingsInput, SettingsRow, SettingsSection, SettingsSwitch, SettingsToggle, useSettingsLook, type SettingsTone } from './settings-look.tsx';
 
 import { localTime } from '../../src/shared/board-time.ts';
-import { importProgress, settings } from '../shared/settings.ts';
+import { baseChanges, baseMapQueue, boardOverview, boardSessionMaps } from '../shared/base.ts';
+import { settings } from '../shared/settings.ts';
+import { mergeConnectedHosts } from './base/host-model.ts';
+import { isCurrentDeviceHost, partitionHostProgress, summarizeHostProgress } from './base/settings.tsx';
 import {
-  buildRemoteDraftPayload, canSubmitRemoteDraft, isLoopbackListen, sameRemoteUrl,
+  BASE_QUERY_PREFIX, buildRemoteDraftPayload, canSubmitRemoteDraft, isLoopbackListen, queryKeys, sameRemoteUrl,
   useCenterStatus, useHostDirectory, useRemoteConnection,
 } from './center-state.ts';
 import { registerHost } from './register-host.ts';
+import { HISTORY_IMPORT_DETAILS, HistoryImportProgress } from './source-settings.tsx';
 import { StorageSettings } from './storage.tsx';
 
-const HISTORY_POLL_MS = 2_000;
 const DATABASE_STATUS_POLL_MS = 3_000;
+const SOURCE_OVERVIEW_POLL_MS = 10_000;
+const HOST_MAP_POLL_MS = 8_000;
 const WEB_BREAK_ALL = Platform.OS === 'web' ? ({ overflowWrap: 'anywhere', wordBreak: 'break-all' } as TextStyle) : undefined;
-
-const description = [
-  'By default, closed and archived sessions contribute metadata such as their name, status and working directory.',
-  'Enable this to import their conversation history. Paseo loads saved sessions without sending prompts, starting turns or incurring model charges.',
-  'Closed sessions become idle. Claude loads into daemon memory and Codex starts a persistent process.',
-  'Archived sessions keep their archive flag. On 0.17.3 both providers can appear idle after reading archived history, with no persistent provider process.',
-  'Turning this off stops future imports and keeps imported history. Restarting the daemon releases loaded sessions.',
-].join('\n');
-
-function HistoryProgress({ selected, theme }: { selected: string[]; theme: PluginTheme }) {
-  const getProgress = useRpc(importProgress);
-  const [result, setResult] = useState<RpcOutput<typeof importProgress>>();
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const state = await getProgress({});
-        if (active) { setResult(state); setError(false); }
-      } catch { if (active) setError(true); }
-      finally { if (active) timer = setTimeout(poll, HISTORY_POLL_MS); }
-    }
-    void poll();
-    return () => { active = false; clearTimeout(timer); };
-  }, [getProgress]);
-  if (!selected.length) return <SettingsRow label="Select hosts to import" />;
-  const sources = result?.sources.filter(s => selected.includes(s.serverId)) ?? [];
-  const ready = !error && sources.length === selected.length && sources.every(s => s.ready);
-  const completed = sources.reduce((n, s) => n + s.completed, 0);
-  const total = sources.reduce((n, s) => n + s.total, 0);
-  const percent = total ? Math.floor(100 * completed / total) : ready ? 100 : 0;
-  const hint = error ? 'Progress unavailable. Retrying…' : !ready ? 'Waiting for the selected hosts to finish listing sessions'
-    : completed === total ? 'Import complete. You can turn off history import.' : 'Based on sessions acknowledged by the center';
-  return <SettingsRow label={`History import · ${completed} / ${total} sessions`} hint={hint}>
-    <View accessibilityRole="progressbar" accessibilityLabel="History import" accessibilityValue={{ min: 0, max: 100, now: percent }}
-      style={{ width: 100, height: 6, borderRadius: 3, overflow: 'hidden', backgroundColor: theme.colors.surface2 }}>
-      <View style={{ width: `${percent}%`, height: 6, backgroundColor: theme.colors.accent }} />
-    </View>
-  </SettingsRow>;
-}
 
 async function copyToClipboard(text: string): Promise<boolean> {
   try {
@@ -316,11 +280,30 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
   </View>;
 }
 
-/** Client Mode → Sync: shows this device's push/collection state and local past-conversation import toggle. */
+/** Client Mode → Sync: shows this device's push/collection state, its own weaving control, and past-conversation import. */
 export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'host' | 'theme'>) {
+  const { colors, compact, font } = useSettingsLook();
   const remote = useRemoteConnection({ hostId: host.id });
   const prefs = useSettings(settings);
+  const readQueue = useRpc(baseMapQueue);
+  const sessionMaps = useRpc(boardSessionMaps);
   const [help, showHelp] = useState(false);
+
+  const queueKey = queryKeys.base(host.id, 'map-queue', {});
+  const queue = useQuery({
+    queryKey: queueKey,
+    queryFn: () => readQueue({}),
+    refetchInterval: HOST_MAP_POLL_MS,
+    retry: false,
+  });
+  useSubscription(baseChanges, {}, (change) => {
+    if (change === 'ready' || change.home || change.sessions.length > 0) void queue.refetch();
+  });
+  const setHostPaused = useMutation({
+    mutationFn: ({ targetHost, paused }: { targetHost: string; paused: boolean }) =>
+      sessionMaps({ action: 'set_host_paused', host: targetHost, paused }),
+    onSuccess: () => { void queue.refetch(); },
+  });
 
   const { state, busy } = remote;
   const error = remote.error || remote.loadError || state?.remoteError || '';
@@ -348,11 +331,18 @@ export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'ho
           ? `Your Host Mode center (${state.remoteUrl}) already collects this device directly — no duplicate push needed.`
           : `Negotiating automatic session sync with ${state.remoteUrl}…`;
 
+  const queueValue = queue.data && 'value' in queue.data ? queue.data.value : undefined;
+  const selfRow = (queueValue?.progress?.byHost ?? []).find(
+    (row) => row.online !== false && isCurrentDeviceHost(row.host, host.label, host.id),
+  );
+  const selfProgress = selfRow
+    ? summarizeHostProgress(selfRow, queueValue?.progress?.activeHost, queueValue?.progress?.activeKind ?? null)
+    : undefined;
   const canImportLocally = collectionMode !== 'collected_by_primary';
 
   return <SettingsSection
     title="This device"
-    description="Controls how sessions created on this Client Mode machine sync into your Host Mode center."
+    description="Controls how sessions created on this Client Mode machine sync and weave on your Host Mode center."
     trailing={badge}>
     <SettingsRow
       label={deviceLabel}
@@ -367,6 +357,45 @@ export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'ho
         />
       )}
     </SettingsRow>
+    {selfProgress && (
+      <View style={{
+        paddingHorizontal: 16,
+        paddingVertical: compact ? 11 : 13,
+        borderBottomWidth: 1,
+        borderColor: colors.border,
+        gap: 6,
+      }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1, minWidth: 0 }}>
+            <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: selfProgress.paused ? colors.foregroundMuted : selfProgress.color }} />
+            <Text style={{ ...font(-1), fontWeight: '500', color: colors.foreground }}>Session weaving</Text>
+            {selfProgress.paused && <SettingsBadge tone="muted" label="Paused" />}
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text style={{ ...font(-2), color: colors.foregroundMuted, fontVariant: ['tabular-nums'] }}>{selfProgress.countsLabel}</Text>
+            <SettingsButton
+              size="compact"
+              variant={selfProgress.paused ? 'accent' : 'default'}
+              label={setHostPaused.isPending ? (selfProgress.paused ? 'Resuming…' : 'Pausing…') : selfProgress.paused ? 'Resume' : 'Pause'}
+              disabled={setHostPaused.isPending}
+              onPress={() => setHostPaused.mutate({ targetHost: selfProgress.host, paused: !selfProgress.paused })}
+            />
+          </View>
+        </View>
+        {selfProgress.percent !== null && (
+          <View style={{ width: '100%', height: 4, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.surface2 }}>
+            <View style={{
+              width: `${selfProgress.percent}%`,
+              height: 4,
+              borderRadius: 2,
+              backgroundColor: selfProgress.paused ? colors.foregroundMuted : selfProgress.percent === 100 ? colors.statusSuccess : selfProgress.color,
+            }} />
+          </View>
+        )}
+        <Text style={{ ...font(-2), color: colors.foregroundMuted }}>{selfProgress.detail}</Text>
+        {setHostPaused.isError && <Text style={{ ...font(-2), color: colors.statusWarning }}>{setHostPaused.error.message}</Text>}
+      </View>
+    )}
     {canImportLocally && prefs.status === 'ready' && <>
       <SettingsSwitch
         label="Import past conversations"
@@ -380,8 +409,8 @@ export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'ho
         actionLabel={help ? 'Hide details' : 'Details'}
         onPress={() => showHelp(!help)}
       />
-      {help && <SettingsRow label="Reading saved sessions" hint={description} />}
-      {prefs.values.readClosed && <HistoryProgress selected={[host.id]} theme={theme} />}
+      {help && <SettingsRow label="Reading saved sessions" hint={HISTORY_IMPORT_DETAILS} />}
+      {prefs.values.readClosed && <HistoryImportProgress selected={[host.id]} theme={theme} />}
       {prefs.saveError && <SettingsRow label="Could not save" error={prefs.saveError} />}
     </>}
     {!canImportLocally && (
@@ -420,14 +449,40 @@ export function SwitchToHostCard({ hostId, remoteUrl, onSwitched }: { hostId?: s
 }
 
 export function DatabaseSettings({ hostId }: { hostId?: string } = {}) {
+  const { colors, compact, font } = useSettingsLook();
   const center = useCenterStatus(hostId, { pollMs: DATABASE_STATUS_POLL_MS, staleTime: 0 });
+  const readQueue = useRpc(baseMapQueue);
+  const sessionMaps = useRpc(boardSessionMaps);
+  const cache = useQueryClient();
   const [confirming, confirm] = useState(false);
+  const [showHistorical, setShowHistorical] = useState(false);
+  const [confirmPurgeHost, setConfirmPurgeHost] = useState<string | null>(null);
+  const [purgeNotice, setPurgeNotice] = useState('');
   const state = center.data;
+  const isRemote = state?.mode === 'remote';
   const resetRecover = center.recover.reset;
-  const isHealthy = state?.mode === 'remote' ? state.remoteConnected === true : state?.running === true;
+  const isHealthy = isRemote ? state.remoteConnected === true : state?.running === true;
   useEffect(() => {
     if (isHealthy) resetRecover();
   }, [isHealthy, resetRecover]);
+
+  const queueKey = queryKeys.base(hostId ?? 'local', 'map-queue', {});
+  const queue = useQuery({
+    queryKey: queueKey,
+    queryFn: () => readQueue({}),
+    enabled: !isRemote && state?.running === true,
+    retry: false,
+  });
+  const purgeOfflineHost = useMutation({
+    mutationFn: (host: string) => sessionMaps({ action: 'purge_offline_host', host }),
+    onSuccess: (_res, host) => {
+      setConfirmPurgeHost(null);
+      setPurgeNotice(`Removed stored data for ${host}.`);
+      void queue.refetch();
+      if (hostId) void cache.invalidateQueries({ queryKey: [BASE_QUERY_PREFIX, hostId] });
+    },
+  });
+
   const error = center.recover.isError
     ? 'Operation failed. Try again.'
     : center.isError
@@ -439,7 +494,7 @@ export function DatabaseSettings({ hostId }: { hostId?: string } = {}) {
     center.recover.mutate(action);
   }
 
-  if (state?.mode === 'remote') {
+  if (isRemote) {
     const badge = state.remoteConnected
       ? <SettingsBadge dot tone="success" label="Remote" />
       : <SettingsBadge dot tone="warning" label="Offline" />;
@@ -452,6 +507,14 @@ export function DatabaseSettings({ hostId }: { hostId?: string } = {}) {
       {!state.remoteConnected && <SettingsAction label="Check primary center connection" actionLabel="Retry" disabled={center.recover.isPending} onPress={() => recover('retry')} />}
     </SettingsSection>;
   }
+
+  const queueValue = queue.data && 'value' in queue.data ? queue.data.value : undefined;
+  const offlineHosts = partitionHostProgress(
+    (queueValue?.progress?.byHost ?? []).map((row) =>
+      summarizeHostProgress(row, queueValue?.progress?.activeHost, queueValue?.progress?.activeKind ?? null),
+    ),
+  ).offline;
+
   const badge = state?.running
     ? <SettingsBadge dot tone="success" label="Online" />
     : state ? <SettingsBadge dot tone="warning" label="Attention" />
@@ -461,27 +524,168 @@ export function DatabaseSettings({ hostId }: { hostId?: string } = {}) {
     {state?.reason && <SettingsAction label="Check database and configuration" actionLabel="Retry with recovered files" disabled={center.recover.isPending} onPress={() => recover('retry')} />}
     {state?.canStartFresh && <SettingsAction label={confirming ? 'Create a database and replace the saved identity' : 'Original database missing'}
       actionLabel={confirming ? 'Confirm new database' : 'Start fresh'} disabled={center.recover.isPending} onPress={() => confirming ? recover('fresh') : confirm(true)} />}
+    {!!purgeNotice && <SettingsRow label={purgeNotice} />}
+    {purgeOfflineHost.isError && <SettingsRow label="Cleanup failed" error={purgeOfflineHost.error.message} />}
+    {offlineHosts.length > 0 && (
+      <View style={{ borderBottomWidth: 1, borderColor: colors.border }}>
+        <View style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          paddingHorizontal: 16,
+          paddingVertical: compact ? 11 : 13,
+        }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ ...font(), fontWeight: compact ? '400' : '500', color: colors.foreground }}>
+              Disconnected host data
+            </Text>
+            <Text style={{ ...font(-1), color: colors.foregroundMuted }}>
+              {`${offlineHosts.length} disconnected or legacy ${offlineHosts.length === 1 ? 'host has' : 'hosts have'} historical records on disk (hidden from Dashboard & Sources).`}
+            </Text>
+          </View>
+          <SettingsButton
+            size="compact"
+            label={showHistorical ? 'Hide' : 'Manage'}
+            expanded={showHistorical}
+            onPress={() => {
+              setShowHistorical((prev) => !prev);
+              setConfirmPurgeHost(null);
+            }}
+          />
+        </View>
+        {showHistorical && (
+          <View style={{ paddingHorizontal: 16, paddingBottom: 14, gap: 10 }}>
+            <Text style={{ ...font(-2), color: colors.foregroundMuted }}>
+              Removing a disconnected host clears its locally collected sessions, turns, digests, and maps while keeping projects intact.
+            </Text>
+            {offlineHosts.map((item) => {
+              const confirmThis = confirmPurgeHost === item.host;
+              const purgingThis = purgeOfflineHost.isPending && purgeOfflineHost.variables === item.host;
+              return (
+                <View key={item.host} style={{ gap: 6, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text numberOfLines={1} style={{ ...font(-1), fontWeight: '500', color: colors.foreground }}>{item.host}</Text>
+                      <Text style={{ ...font(-2), color: colors.foregroundMuted }}>{`${item.countsLabel} · ${item.detail}`}</Text>
+                    </View>
+                    {!confirmThis && (
+                      <SettingsButton
+                        size="compact"
+                        variant="danger"
+                        label="Remove"
+                        accessibilityLabel={`Remove disconnected host data for ${item.host}`}
+                        disabled={purgeOfflineHost.isPending}
+                        onPress={() => setConfirmPurgeHost(item.host)}
+                      />
+                    )}
+                  </View>
+                  {confirmThis && (
+                    <View style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: colors.statusDanger,
+                      backgroundColor: colors.surface0,
+                      gap: 8,
+                    }}>
+                      <Text style={{ ...font(-2), color: colors.foreground }}>
+                        {`Delete all local sessions, turns, digests, and maps for "${item.host}"? Projects stay intact.`}
+                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <SettingsButton
+                          size="compact"
+                          variant="danger"
+                          label={purgingThis ? 'Removing…' : 'Delete data'}
+                          disabled={purgeOfflineHost.isPending}
+                          onPress={() => purgeOfflineHost.mutate(item.host)}
+                        />
+                        <SettingsButton
+                          size="compact"
+                          label="Cancel"
+                          disabled={purgeOfflineHost.isPending}
+                          onPress={() => setConfirmPurgeHost(null)}
+                        />
+                      </View>
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </View>
+    )}
   </SettingsSection>;
 }
 
-export function HostSettings({ host, theme }: PluginSurfaceProps) {
-  const [showHosts, expand] = useState<boolean>();
-  const [help, showHelp] = useState(false);
+const SYNC_STATUS_LABEL: Record<string, { label: string; tone: SettingsTone }> = {
+  ok: { label: 'Online', tone: 'success' },
+  offline: { label: 'Offline', tone: 'warning' },
+  never_reported: { label: 'Awaiting sync', tone: 'muted' },
+  daemon_down: { label: 'Daemon offline', tone: 'danger' },
+};
+
+const DIRECTORY_STATUS_LABEL: Record<string, { label: string; tone: SettingsTone }> = {
+  online: { label: 'Online', tone: 'success' },
+  offline: { label: 'Offline', tone: 'warning' },
+  connecting: { label: 'Connecting', tone: 'muted' },
+  error: { label: 'Error', tone: 'warning' },
+  disabled: { label: 'Disabled', tone: 'muted' },
+};
+
+/**
+ * Single unified Paseo hosts list for Settings → Sources:
+ * - Shows every local/paired Paseo daemon (collect toggle + live sync/weaving progress + per-host Pause/Resume)
+ * - Shows every actively connected Client Mode companion pushing sessions (`Client push`)
+ * - Never shows disconnected/legacy non-Paseo hosts.
+ */
+export function HostSettings({ host }: PluginSurfaceProps) {
+  const { colors, compact, font } = useSettingsLook();
   const api = usePaseo();
   const prefs = useSettings(settings);
-  const expanded = showHosts ?? (prefs.status === 'ready' && prefs.values.selectedHosts.length === 0);
+  const readOverview = useRpc(boardOverview);
+  const readQueue = useRpc(baseMapQueue);
+  const sessionMaps = useRpc(boardSessionMaps);
   const appHosts = useHosts();
   const {
     directory: hosts, known, selectableIds: ids, lastSync: sync, failed: directoryFailed, reload,
-  } = useHostDirectory({ hostId: host.id, enabled: expanded, includeSync: true });
+  } = useHostDirectory({ hostId: host.id, enabled: true, includeSync: true });
+
+  const overviewQuery = useQuery({
+    queryKey: queryKeys.base(host.id, 'overview', {}),
+    queryFn: () => readOverview({}),
+    refetchInterval: SOURCE_OVERVIEW_POLL_MS,
+    retry: false,
+  });
+  const queueQuery = useQuery({
+    queryKey: queryKeys.base(host.id, 'map-queue', {}),
+    queryFn: () => readQueue({}),
+    refetchInterval: HOST_MAP_POLL_MS,
+    retry: false,
+  });
+  useSubscription(baseChanges, {}, (change) => {
+    if (change === 'ready' || change.home || change.sessions.length > 0) {
+      void queueQuery.refetch();
+      void overviewQuery.refetch();
+    }
+  });
+  const setHostPaused = useMutation({
+    mutationFn: ({ targetHost, paused }: { targetHost: string; paused: boolean }) =>
+      sessionMaps({ action: 'set_host_paused', host: targetHost, paused }),
+    onSuccess: () => { void queueQuery.refetch(); },
+  });
+
   const [form, setForm] = useState<{ label: string; connection: string }>();
   const [formRevision, resetForm] = useState(0);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState('');
-  if (prefs.status !== 'ready') return <SettingsSection title="Collection hosts"><SettingsRow label={prefs.status === 'loading' ? 'Loading settings…' : 'Could not load settings'} /></SettingsSection>;
-  const { selectedHosts, readClosed } = prefs.values;
+
+  if (prefs.status !== 'ready') {
+    return <SettingsSection title="Paseo hosts"><SettingsRow label={prefs.status === 'loading' ? 'Loading hosts…' : 'Could not load settings'} /></SettingsSection>;
+  }
+  const { selectedHosts } = prefs.values;
   const setHostsSelected = (nextIds: string[]) => {
-    expand(true);
     void prefs.save({ ...prefs.values, selectedHosts: [...new Set(nextIds)] }, prefs.revision);
   };
   function openForm(label: string) {
@@ -499,43 +703,168 @@ export function HostSettings({ host, theme }: PluginSurfaceProps) {
     setError('');
     if (!(await reload())) setError('Could not load hosts');
   }
-  const lastSync = new Map((sync ?? []).flatMap(s => s.at ? [[s.serverId, localTime(s.at)] as const] : []));
-  const badge = selectedHosts.length > 0
-    ? <SettingsBadge dot tone="accent" label={`${selectedHosts.length} active`} />
-    : <SettingsBadge dot tone="warning" label="None selected" />;
-  return <>
-    <SettingsSection title="Collection hosts" trailing={badge}>
-      <SettingsAction label={selectedHosts.length ? selectedHosts.length + (selectedHosts.length === 1 ? ' host selected' : ' hosts selected') : 'Choose hosts to start collecting'} hint="Selections save automatically." actionLabel={expanded ? 'Hide list' : 'Manage hosts'} onPress={() => expand(!expanded)} />
-      {expanded && <>
-        {directoryFailed && <SettingsRow label="Host directory unavailable" hint="Retrying automatically." />}
-        {!hosts && !directoryFailed && <SettingsRow label="Loading hosts…" />}
-        {error && <SettingsRow label={error} />}
-        <SettingsSwitch label="Select all" disabled={prefs.saving || !ids.length} value={!!ids.length && ids.every(id => selectedHosts.includes(id))}
-          onValueChange={on => setHostsSelected(on ? ids : [])} />
-        {known.map(h => <SettingsSwitch key={h.serverId ?? ('registrationId' in h ? h.registrationId : h.label)} label={h.label ?? h.serverId ?? 'Pending host'}
-          hint={('status' in h ? ({ online: 'Online', offline: 'Offline', connecting: 'Connecting', error: 'Connection error', disabled: 'Disabled' })[h.status] : 'Local host online')
-            + ' · Last sync: ' + (lastSync.get(h.serverId ?? '') ?? (sync ? 'Never synced' : 'Unavailable'))}
-          disabled={!h.serverId || prefs.saving} value={!!h.serverId && selectedHosts.includes(h.serverId)}
-          onValueChange={on => { if (h.serverId) setHostsSelected(on ? [...selectedHosts, h.serverId] : selectedHosts.filter(id => id !== h.serverId)); }} />)}
-        {appHosts.filter(h => !ids.includes(h.serverId)).map(h =>
-          <SettingsAction key={h.serverId} label={h.label} hint="Unregistered" actionLabel="Connect" onPress={() => openForm(h.label)} />)}
-        <SettingsAction label="Other host" actionLabel="Add manually" onPress={() => openForm('')} />
-        {form && <View key={formRevision}>
-          <SettingsInput label="Host name" initialValue={form.label} onChangeText={label => setForm(value => value && { ...value, label })} />
-          <SettingsInput label="Connection address" hint="Enter the daemon address (host:port) or a pairing link from paseo daemon pair on that host."
-            initialValue="" onChangeText={connection => setForm(value => value && { ...value, connection })} />
-          <SettingsAction label="Register host" actionLabel="Connect" disabled={adding || !form.connection.trim()} onPress={() => void add()} />
-          <SettingsAction label="Discard registration" actionLabel="Cancel" disabled={adding} onPress={() => setForm(undefined)} />
-        </View>}
-      </>}
-      <SettingsSwitch label="Import past conversations" hint="Include messages from closed and archived sessions." disabled={prefs.saving} value={readClosed}
-        onValueChange={value => void prefs.save({ ...prefs.values, readClosed: value }, prefs.revision)} />
-      <SettingsAction label="What gets loaded?" actionLabel={help ? 'Hide details' : 'Details'} onPress={() => showHelp(!help)} />
-      {help && <SettingsRow label="Reading saved sessions" hint={description} />}
-      {readClosed && <HistoryProgress selected={selectedHosts} theme={theme} />}
-      {prefs.saveError && <SettingsRow label={prefs.saveError} />}
-    </SettingsSection>
-  </>;
+
+  const lastSyncMap = new Map((sync ?? []).flatMap(s => s.at ? [[s.serverId, s.at] as const] : []));
+  const overviewData = overviewQuery.data && 'value' in overviewQuery.data ? overviewQuery.data.value : undefined;
+  const queueData = queueQuery.data && 'value' in queueQuery.data ? queueQuery.data.value : undefined;
+  const directoryInputs = known.map((entry) => ({
+    serverId: entry.serverId,
+    label: entry.label,
+    isLocal: !('status' in entry),
+    status: 'status' in entry ? entry.status : 'online',
+  }));
+  const rows = mergeConnectedHosts({
+    directory: directoryInputs,
+    selectedHosts,
+    overviewMachines: overviewData?.machines,
+    byHost: queueData?.progress?.byHost,
+    lastSyncByServerId: lastSyncMap,
+  });
+
+  const connectedServerIds = new Set(rows.map((r) => r.serverId).filter((id): id is string => Boolean(id)));
+  const activeCount = rows.filter((r) => r.selected && (r.syncState === 'ok' || r.directoryStatus === 'online' || r.kind === 'client_push')).length;
+  const selectedTotal = rows.filter((r) => r.selected).length;
+  const badge = selectedTotal === 0
+    ? <SettingsBadge dot tone="warning" label="Select a host" />
+    : <SettingsBadge dot tone={activeCount === selectedTotal ? 'success' : 'warning'} label={`${activeCount} connected`} />;
+
+  return <SettingsSection
+    title="Paseo hosts"
+    description="Only Paseo daemons connected to this center appear here and on the Dashboard."
+    trailing={badge}
+  >
+    {directoryFailed && <SettingsRow label="Host directory unavailable" hint="Retrying automatically." />}
+    {!hosts && !directoryFailed && rows.length === 0 && <SettingsRow label="Loading Paseo hosts…" />}
+    {!!error && <SettingsRow label={error} />}
+    {setHostPaused.isError && <SettingsRow label="Could not update weaving pause" error={setHostPaused.error.message} />}
+    {ids.length > 1 && (
+      <SettingsSwitch
+        label="Collect all paired hosts"
+        disabled={prefs.saving || !ids.length}
+        value={ids.every(id => selectedHosts.includes(id))}
+        onValueChange={on => setHostsSelected(on ? ids : [])}
+      />
+    )}
+    {rows.map((row) => {
+      const summary = row.weaving
+        ? summarizeHostProgress(row.weaving, queueData?.progress?.activeHost, queueData?.progress?.activeKind ?? null)
+        : undefined;
+      const isOnline = row.kind === 'client_push'
+        ? true
+        : row.selected && row.syncState
+          ? row.syncState === 'ok'
+          : row.directoryStatus === 'online';
+      const statusBadge = row.kind === 'client_push'
+        ? { label: 'Client push', tone: 'success' as SettingsTone }
+        : row.selected && row.syncState
+          ? (SYNC_STATUS_LABEL[row.syncState] ?? { label: row.syncState, tone: 'muted' as SettingsTone })
+          : (DIRECTORY_STATUS_LABEL[row.directoryStatus] ?? { label: row.directoryStatus, tone: 'muted' as SettingsTone });
+      const metaParts = [
+        !row.selected
+          ? 'Not collecting'
+          : summary
+            ? `${summary.countsLabel} · ${summary.detail}`
+            : null,
+        row.selected && row.lastSyncAt ? `Synced ${localTime(row.lastSyncAt)}` : null,
+      ].filter(Boolean);
+      const togglingPause = setHostPaused.isPending && setHostPaused.variables?.targetHost === summary?.host;
+
+      return (
+        <View
+          key={row.key}
+          style={{
+            paddingHorizontal: 16,
+            paddingVertical: compact ? 11 : 13,
+            borderBottomWidth: 1,
+            borderColor: colors.border,
+            gap: 6,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                <View style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 3.5,
+                  backgroundColor: row.selected && isOnline && !summary?.paused ? row.color : colors.foregroundMuted,
+                  opacity: row.selected && isOnline ? 1 : 0.45,
+                }} />
+                <Text numberOfLines={1} style={{ ...font(), fontWeight: '500', color: row.selected ? colors.foreground : colors.foregroundMuted, flexShrink: 1 }}>
+                  {row.label}
+                </Text>
+                {row.kind === 'local' && <SettingsBadge tone="muted" label="This host" />}
+                <SettingsBadge dot tone={statusBadge.tone} label={statusBadge.label} />
+                {summary?.paused && <SettingsBadge tone="muted" label="Weaving paused" />}
+              </View>
+              {metaParts.length > 0 && (
+                <Text style={{ ...font(-1), color: colors.foregroundMuted }}>
+                  {metaParts.join(' · ')}
+                </Text>
+              )}
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+              {row.selected && summary && (
+                <SettingsButton
+                  size="compact"
+                  variant={summary.paused ? 'accent' : 'default'}
+                  label={togglingPause ? (summary.paused ? 'Resuming…' : 'Pausing…') : summary.paused ? 'Resume' : 'Pause'}
+                  accessibilityLabel={`${summary.paused ? 'Resume' : 'Pause'} weaving for ${row.label}`}
+                  disabled={setHostPaused.isPending}
+                  onPress={() => setHostPaused.mutate({ targetHost: summary.host, paused: !summary.paused })}
+                />
+              )}
+              {row.kind !== 'client_push' && (
+                <SettingsToggle
+                  label={`Collect ${row.label}`}
+                  disabled={!row.serverId || prefs.saving}
+                  value={row.selected}
+                  onValueChange={(on) => {
+                    if (row.serverId) {
+                      setHostsSelected(on ? [...selectedHosts, row.serverId] : selectedHosts.filter(id => id !== row.serverId));
+                    }
+                  }}
+                />
+              )}
+            </View>
+          </View>
+          {row.selected && summary && summary.percent !== null && (
+            <View
+              accessibilityRole="progressbar"
+              accessibilityLabel={`${row.label} session weaving progress`}
+              accessibilityValue={{ min: 0, max: 100, now: summary.percent }}
+              style={{ width: '100%', height: 4, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.surface2 }}
+            >
+              <View style={{
+                width: `${summary.percent}%`,
+                height: 4,
+                borderRadius: 2,
+                backgroundColor: summary.paused
+                  ? colors.foregroundMuted
+                  : summary.percent === 100
+                    ? colors.statusSuccess
+                    : summary.tone === 'warning'
+                      ? colors.statusWarning
+                      : row.color,
+              }} />
+            </View>
+          )}
+        </View>
+      );
+    })}
+    {appHosts.filter(h => h.status === 'online' && !ids.includes(h.serverId) && !connectedServerIds.has(h.serverId)).map(h => (
+      <SettingsAction key={h.serverId} label={h.label} hint="Online in Paseo App — register to collect directly." actionLabel="Connect" onPress={() => openForm(h.label)} />
+    ))}
+    <SettingsAction label="Add Paseo host" hint="Pair another Paseo daemon by address or pairing link." actionLabel={form ? 'Close' : 'Add host'} onPress={() => form ? setForm(undefined) : openForm('')} />
+    {form && <View key={formRevision}>
+      <SettingsInput label="Host name" initialValue={form.label} onChangeText={label => setForm(value => value && { ...value, label })} />
+      <SettingsInput label="Connection address" hint="Enter the daemon address (host:port) or a pairing link from paseo daemon pair on that host."
+        initialValue="" onChangeText={connection => setForm(value => value && { ...value, connection })} />
+      <SettingsAction label="Register host" actionLabel="Connect" disabled={adding || !form.connection.trim()} onPress={() => void add()} />
+      <SettingsAction label="Discard registration" actionLabel="Cancel" disabled={adding} onPress={() => setForm(undefined)} />
+    </View>}
+    {prefs.saveError && <SettingsRow label="Could not save" error={prefs.saveError} />}
+  </SettingsSection>;
 }
 export function StoragePreferences() {
   const prefs = useSettings(settings);
