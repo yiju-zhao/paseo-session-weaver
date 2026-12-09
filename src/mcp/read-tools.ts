@@ -245,7 +245,7 @@ function listSessionsTool(db: DatabaseSync, deps: DomainDeps): ToolDef {
           .map((s) => {
             const status = s.effective_status + (s.merged_into !== null ? '（已合并）' : '') + (s.ignored ? '（已忽略）' : '');
             const linked = titles.get(s.key);
-            return `- ${[s.short_id, s.machine, s.agent_kind, status, oneLine(s.title ?? '') || '-', `项目：${linked ? linked.join('、') : '无'}`].join(' · ')}`;
+            return `- ${[s.short_id, s.machine, s.agent_kind, status, oneLine(s.title ?? '') || '-', `项目：${linked ? linked.join('、') : '无'}`, `s:${s.short_id}`].join(' · ')}`;
           })
           .join('\n'),
       };
@@ -266,7 +266,8 @@ function resolveSession(db: DatabaseSync, hint: string, now: Date): string | nul
   if (db.prepare('SELECT 1 FROM sessions WHERE key = ?').get(hint) !== undefined) {
     target = mergeTarget(db, hint);
   } else {
-    const targets = new Set(findByShortId(db, hint, now).map((s) => mergeTarget(db, s.key)));
+    const cleaned = hint.startsWith('s:') ? hint.slice(2) : hint;
+    const targets = new Set(findByShortId(db, cleaned, now).map((s) => mergeTarget(db, s.key)));
     target = targets.size === 1 ? [...targets][0] : null;
   }
   if (target === null) return null;

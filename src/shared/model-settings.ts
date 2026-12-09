@@ -12,10 +12,13 @@ export type AnthropicAccount = (typeof ANTHROPIC_ACCOUNTS)[number];
 export const SECRET_SLOTS = ['anthropic', 'claude_code', 'openai', 'gemini', 'openrouter', 'custom'] as const;
 export type SecretSlot = (typeof SECRET_SLOTS)[number];
 
-/** One role's model and the provider that runs it. */
-export type ModelSelection = { provider: ModelProvider; model: string };
+/** One reasoning-effort choice advertised by a provider's model catalog. */
+export type EffortOption = { id: string; label: string; description?: string; isDefault?: boolean };
+
+/** One role's model, the provider that runs it, and an optional reasoning effort override. */
+export type ModelSelection = { provider: ModelProvider; model: string; effort?: string };
 /** The same selection as one string, `<provider>/<model>`, which is what a call carries as its model. */
-export function modelRef({ provider, model }: ModelSelection): string {
+export function modelRef({ provider, model }: Pick<ModelSelection, 'provider' | 'model'>): string {
   return provider + '/' + model;
 }
 export function parseModelRef(ref: string): ModelSelection {
@@ -48,10 +51,62 @@ export function samePaseoModel(a: string, b: string): boolean {
 }
 
 /** A Steward is a Paseo agent, so it runs on any ready Paseo provider (e.g. `claude`, `codex`, `opencode`, `antigravity`). */
-export type StewardModel = { provider: string; model: string };
+export type StewardModel = { provider: string; model: string; effort?: string };
 
 /** A model a provider offers, as the UI lists it. */
-export type CatalogModel = { id: string; label: string; group?: string };
+export type CatalogModel = {
+  id: string;
+  label: string;
+  group?: string;
+  effortOptions?: EffortOption[];
+  defaultEffort?: string;
+};
+
+/**
+ * Normalizes provider-reported effort/thinking options: drops blank/duplicate entries and synthetic
+ * `"default"` placeholders (since leaving effort unset already selects the provider default).
+ */
+export function normalizeEffortOptions(
+  rawOptions: readonly { id?: unknown; label?: unknown; description?: unknown; isDefault?: unknown }[] | null | undefined,
+  rawDefault?: string | null,
+): { effortOptions?: EffortOption[]; defaultEffort?: string } {
+  if (!Array.isArray(rawOptions) || rawOptions.length === 0) return {};
+  const defaultId = typeof rawDefault === 'string' && rawDefault.trim() ? rawDefault.trim() : undefined;
+  const seen = new Set<string>();
+  const options: EffortOption[] = [];
+  let droppedDefaultPlaceholder = false;
+  for (const item of rawOptions) {
+    if (!item || typeof item.id !== 'string') continue;
+    const id = item.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : id;
+    const isDefault = item.isDefault === true || (defaultId !== undefined && id === defaultId);
+    // Providers like OpenCode include a synthetic `{ id: 'default', label: 'Default' }` entry.
+    // Leaving `effort` unset already delegates to the provider default, so avoid a duplicate "Default" choice.
+    if (id.toLowerCase() === 'default' && (isDefault || label.toLowerCase() === 'default')) {
+      if (defaultId === id) droppedDefaultPlaceholder = true;
+      continue;
+    }
+    const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim() : undefined;
+    options.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+      ...(isDefault ? { isDefault: true } : {}),
+    });
+  }
+  if (options.length === 0) return {};
+  const resolvedDefault = !droppedDefaultPlaceholder
+    ? (defaultId && options.some((opt) => opt.id === defaultId)
+      ? defaultId
+      : options.find((opt) => opt.isDefault)?.id)
+    : undefined;
+  return {
+    effortOptions: options,
+    ...(resolvedDefault ? { defaultEffort: resolvedDefault } : {}),
+  };
+}
 /** One provider's models. `off` and `unconfigured` are not asked yet; `error` is a provider that answered with a problem. */
 export type ProviderCatalog =
   | { provider: ModelProvider; status: 'ready'; models: CatalogModel[]; at: string }
@@ -129,8 +184,17 @@ export function resolveProbeModel(input: {
 }
 
 export const ANALYSIS_ROLE_LABEL = 'task-manager/role';
-
+export const STEWARD_PROJECT_LABEL = 'task-manager/project';
 
 export function isAnalysisWorker(agent: { labels?: Record<string, string> }) {
   return agent.labels?.[ANALYSIS_ROLE_LABEL] === 'analysis';
+}
+
+export function isStewardAgent(agent: { labels?: Record<string, string> }) {
+  return agent.labels?.[ANALYSIS_ROLE_LABEL] === 'steward';
+}
+
+/** Internal Session Weaver agents (background analysis workers and Ask Steward) are excluded from session collection. */
+export function isTaskManagerInternalAgent(agent: { labels?: Record<string, string> }) {
+  return isAnalysisWorker(agent) || isStewardAgent(agent);
 }

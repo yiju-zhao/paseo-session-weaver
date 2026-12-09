@@ -1,6 +1,8 @@
 import { defineRpc } from '@getpaseo/plugin';
 import { z } from 'zod';
 
+import type { PaseoToolsStatus } from './models.ts';
+
 /**
  * Getting started state machine for Session Weaver, adapted from Follow-up's onboarding model.
  * Pure and deterministic so install classification, adaptive mode branching, resume, and popup
@@ -214,4 +216,18 @@ export function setupEntryState(
     default:
       return { kind: 'idle', resume: false, step, stepNumber, totalSteps };
   }
+}
+
+/**
+ * Decides whether completing the Models step or finishing Host Mode setup should automatically enable
+ * Paseo agent tools on the local daemon. Checked by default in Host Mode, skipped in Client Mode or
+ * when already enabled / blocked by static `daemon.mcp.enabled: false` / opted out by the user.
+ */
+export function shouldAutoEnablePaseoTools(input: {
+  mode: SetupMode;
+  autoEnable: boolean;
+  status?: PaseoToolsStatus;
+}): boolean {
+  if (input.mode !== 'host' || !input.autoEnable) return false;
+  return input.status === undefined || input.status === 'disabled';
 }

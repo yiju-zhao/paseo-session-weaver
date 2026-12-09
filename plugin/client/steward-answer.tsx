@@ -33,12 +33,22 @@ function StewardCard({ children }: { children: ReactNode }): ReactElement {
   return <View style={{ gap: 6, padding: 14, borderWidth: 1, borderColor: colors.border, borderRadius: 9, backgroundColor: colors.surface1 }}>{children}</View>;
 }
 
-export function StewardAnswer({ text, openScreen }: { text: string; openScreen: OpenScreen }) {
+export function StewardAnswer({ text, openScreen, selectedSection, onSelectSection }: {
+  text: string;
+  openScreen: OpenScreen;
+  selectedSection?: number;
+  onSelectSection?(index: number): void;
+}) {
   const { host, theme: { colors } } = useBase();
   const [original, setOriginal] = useState(false);
   const model = useMemo(() => parseStewardAnswer(text), [text]);
   const document = useMemo(() => answerSections(model.blocks), [model]);
-  const [selected, select] = useState(0);
+  const [localSelected, setLocalSelected] = useState(0);
+  const selected = selectedSection ?? localSelected;
+  const select = (index: number) => {
+    setLocalSelected(index);
+    onSelectSection?.(index);
+  };
   const [wide, setWide] = useState(false);
   const read = useRpc(boardCitationLabels);
   const titles = useQueries({ queries: model.batches.map(refs => ({
@@ -53,7 +63,10 @@ export function StewardAnswer({ text, openScreen }: { text: string; openScreen: 
   const sourceLabel = (citation: Citation) => rawCitation(citation) ? labels[citation.address] || citation.text : citation.text;
   const rich = (parts: Inline, style?: TextStyle, header = false, lines?: number) =>
     <Text numberOfLines={lines} accessibilityRole={header ? 'header' : undefined} style={[body, style]}>{parts.map((part, i) => {
-      const font: TextStyle | undefined = part.style === 'strong' ? { fontWeight: '700' } : part.style === 'code' ? { fontFamily: mono } : undefined;
+      const font: TextStyle | undefined = part.style === 'strong' ? { fontWeight: '700' }
+        : part.style === 'italic' ? { fontStyle: 'italic' }
+          : part.style === 'code' ? { fontFamily: mono }
+            : undefined;
       if (!part.citation) return font ? <Text key={i} style={font}>{part.text}</Text> : part.text;
       const citation = part.citation;
       const label = sourceLabel(citation);
@@ -93,18 +106,21 @@ export function StewardAnswer({ text, openScreen }: { text: string; openScreen: 
         </View>;
       }
       case 'chart': {
-        const largest = block.bars.reduce((max, bar) => Math.max(max, bar.count), 1);
-        return <StewardCard>{block.bars.map(({ source, count }, i) =>
-          <Pressable key={i} accessibilityRole="link" accessibilityLabel={sourceLabel(source) + ', ' + count} accessibilityHint={source.address}
+        const largest = block.bars.reduce((max, bar) => Math.max(max, bar.count), 0);
+        const scale = largest > 0 ? largest : 1;
+        return <StewardCard>{block.bars.map(({ source, count, display }, i) => {
+          const shown = display ?? String(count);
+          return <Pressable key={i} accessibilityRole="link" accessibilityLabel={sourceLabel(source) + ', ' + shown} accessibilityHint={source.address}
             onPress={() => openScreen(source.route)} style={({ pressed }) => ({ gap: 5, paddingVertical: 6, opacity: pressed ? 0.75 : 1 })}>
             <View style={{ flexDirection: 'row', gap: 12, justifyContent: 'space-between' }}>
               <Text style={[body, { color: colors.accent, flexShrink: 1 }]}>{sourceLabel(source)}</Text>
-              <Text style={[body, { fontVariant: ['tabular-nums'], fontWeight: '600' }]}>{count}</Text>
+              <Text style={[body, { fontVariant: ['tabular-nums'], fontWeight: '600' }]}>{shown}</Text>
             </View>
             <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.surface2, overflow: 'hidden' }}>
-              <View style={{ height: '100%', width: `${100 * count / largest}%`, backgroundColor: colors.accent }} />
+              <View style={{ height: '100%', width: `${100 * count / scale}%`, backgroundColor: colors.accent }} />
             </View>
-          </Pressable>)}</StewardCard>;
+          </Pressable>;
+        })}</StewardCard>;
       }
     }
   }

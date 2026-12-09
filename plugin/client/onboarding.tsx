@@ -10,15 +10,15 @@ import {
 
 import { ANTHROPIC_ACCOUNTS, type AnthropicAccount, type ModelProvider } from '../../src/shared/model-settings.ts';
 import {
-  finishSetupLine, onboardingAct, setupPopup, setupSteps, shownStep,
+  finishSetupLine, onboardingAct, setupPopup, setupSteps, shouldAutoEnablePaseoTools, shownStep,
   type OnboardingStep, type OnboardingView, type SetupMode,
 } from '../shared/onboarding.ts';
 import { settings } from '../shared/settings.ts';
 import type { SettingsCategory } from '../shared/settings-nav.ts';
 import {
   buildRemoteDraftPayload, canSubmitRemoteDraft, queryKeys,
-  useCenterStatus, useHostDirectory, useModelProviders, useRemoteConnection,
-  type ModelCatalogEntry, type ModelChange, type ModelProviderState,
+  useCenterStatus, useHostDirectory, useModelProviders, usePaseoTools, useRemoteConnection,
+  type ModelCatalogEntry, type ModelChange, type ModelProviderState, type PaseoToolsData,
 } from './center-state.ts';
 import { useGuideT } from './guide.tsx';
 import { setupCoordinator, useOnboarding, useSetupLauncher, useSetupState } from './setup-coordinator.ts';
@@ -785,11 +785,21 @@ function ModelsStep({
   colors,
   compact,
   hostId,
+  paseoTools,
+  autoEnablePaseoTools,
+  paseoToolsBusy,
+  paseoToolsError,
+  onToggleAutoEnablePaseoTools,
   onOpenModelsSettings,
 }: {
   colors: Colors;
   compact: boolean;
   hostId: string;
+  paseoTools?: PaseoToolsData;
+  autoEnablePaseoTools: boolean;
+  paseoToolsBusy: boolean;
+  paseoToolsError: string;
+  onToggleAutoEnablePaseoTools(next: boolean): void;
   onOpenModelsSettings(): void;
 }): ReactElement {
   const t = useGuideT();
@@ -805,6 +815,7 @@ function ModelsStep({
   };
 
   const readyProviders = (state?.providers ?? []).filter(p => p.enabled && p.ready);
+  const cliCommand = paseoTools?.cliCommand ?? 'paseo daemon config set daemon.tools.enabled true';
 
   return <View style={{ gap: 10 }}>
     {state && (
@@ -841,6 +852,44 @@ function ModelsStep({
       ))}
     </Panel>
 
+    <Panel colors={colors}>
+      {paseoTools?.status === 'mcp_disabled' ? (
+        <View style={{ paddingHorizontal: compact ? 14 : 16, paddingVertical: 11, gap: 2 }}>
+          <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: '500', color: colors.statusWarning }}>
+            {t('modelsPaseoToolsMcpOffTitle')}
+          </Text>
+          <Text style={{ fontSize: 12, lineHeight: 16.5, color: colors.foregroundMuted }}>
+            {t('modelsPaseoToolsMcpOffHint')}
+          </Text>
+        </View>
+      ) : paseoTools?.status === 'unavailable' ? (
+        <View style={{ paddingHorizontal: compact ? 14 : 16, paddingVertical: 11, gap: 2 }}>
+          <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: '500', color: colors.foreground }}>
+            {t('modelsPaseoToolsLabel')}
+          </Text>
+          <Text style={{ fontSize: 12, lineHeight: 16.5, color: colors.foregroundMuted }}>
+            {t('modelsPaseoToolsUnavailableHint', { cmd: cliCommand })}
+          </Text>
+        </View>
+      ) : (
+        <SwitchRow
+          first
+          colors={colors}
+          compact={compact}
+          label={t('modelsPaseoToolsLabel')}
+          hint={paseoTools?.status === 'enabled'
+            ? t('modelsPaseoToolsAlreadyOn')
+            : autoEnablePaseoTools
+              ? t('modelsPaseoToolsWillEnable')
+              : t('modelsPaseoToolsOffHint', { cmd: cliCommand })}
+          value={paseoTools?.status === 'enabled' ? true : autoEnablePaseoTools}
+          disabled={paseoToolsBusy || paseoTools?.status === 'enabled'}
+          onChange={onToggleAutoEnablePaseoTools}
+        />
+      )}
+    </Panel>
+
+    {!!paseoToolsError && <Text style={{ fontSize: 12, color: colors.statusWarning }}>{paseoToolsError}</Text>}
     {!!error && <Text style={{ fontSize: 12, color: colors.statusWarning }}>{error}</Text>}
 
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -977,6 +1026,12 @@ export function Setup({
     enabled: actualMode === 'host' && center.data?.running === true,
     loadCatalog: false,
   });
+  const paseoTools = usePaseoTools({
+    hostId: deps.hostId,
+    enabled: effectiveMode === 'host' && center.data?.running === true,
+  });
+  const [autoEnablePaseoTools, setAutoEnablePaseoTools] = useState(true);
+  const [paseoToolsError, setPaseoToolsError] = useState('');
 
   const [savedStep, setSavedStep] = useState<OnboardingStep>(view.step);
   const stepSeqRef = useRef(0);
@@ -1007,13 +1062,36 @@ export function Setup({
 
   const ui = useSetupState();
 
+  const ensurePaseoToolsIfNeeded = async () => {
+    if (!shouldAutoEnablePaseoTools({ mode: effectiveMode, autoEnable: autoEnablePaseoTools, status: paseoTools.data?.status })) {
+      return;
+    }
+    setPaseoToolsError('');
+    try {
+      const next = await paseoTools.enable.mutateAsync();
+      if (next.status === 'disabled' || next.status === 'unavailable') {
+        setPaseoToolsError(next.message || `Enable “Paseo tools” in Paseo Host Settings or run \`${next.cliCommand}\`.`);
+      }
+    } catch (err) {
+      setPaseoToolsError(err instanceof Error ? err.message : 'Could not enable Paseo tools automatically.');
+    }
+  };
+
   const go = (next: OnboardingStep) => {
     setSavedStep(next);
     scroll.current?.scrollTo({ y: 0, animated: false });
     move.mutate({ action: 'step', step: next });
   };
 
-  const finish = () => {
+  const advance = async () => {
+    if (step === 'models') {
+      await ensurePaseoToolsIfNeeded();
+    }
+    go(steps[index + 1] ?? 'tour');
+  };
+
+  const finish = async () => {
+    await ensurePaseoToolsIfNeeded();
     setupCoordinator.set({ done: true });
     move.mutate({ action: 'finish' }, {
       onError: () => setupCoordinator.set({ done: false }),
@@ -1066,6 +1144,17 @@ export function Setup({
               ? t('doneFactModels', { providers: readyProviders.map(p => PROVIDER_LABELS[p.provider]).join(', ') })
               : t('doneFactNoModels'),
           },
+          ...(paseoTools.data?.status === 'enabled'
+            ? [{ icon: 'Wrench' as const, tone: 'success' as const, line: t('doneFactPaseoToolsOn') }]
+            : paseoTools.data?.status === 'mcp_disabled'
+              ? [{ icon: 'Wrench' as const, tone: 'warning' as const, line: t('doneFactPaseoToolsMcpOff') }]
+              : paseoTools.data?.status === 'disabled' || Boolean(paseoToolsError)
+                ? [{
+                    icon: 'Wrench' as const,
+                    tone: 'warning' as const,
+                    line: t('doneFactPaseoToolsOff', { cmd: paseoTools.data?.cliCommand ?? 'paseo daemon config set daemon.tools.enabled true' }),
+                  }]
+                : []),
           { icon: 'Map', tone: 'muted', line: t('doneFactMap') },
         ];
 
@@ -1159,6 +1248,11 @@ export function Setup({
       colors={colors}
       compact={compact}
       hostId={deps.hostId}
+      paseoTools={paseoTools.data}
+      autoEnablePaseoTools={autoEnablePaseoTools}
+      paseoToolsBusy={paseoTools.enable.isPending}
+      paseoToolsError={paseoToolsError}
+      onToggleAutoEnablePaseoTools={setAutoEnablePaseoTools}
       onOpenModelsSettings={() => {
         setupCoordinator.close();
         deps.openSettings('models');
@@ -1193,8 +1287,8 @@ export function Setup({
         kind="primary"
         icon={last ? 'Check' : undefined}
         title={last ? t('finish') : needsMoreAttention ? t('continueAnyway') : t('continue')}
-        loading={last && move.isPending}
-        onPress={() => (last ? finish() : go(steps[index + 1] ?? 'tour'))}
+        loading={paseoTools.enable.isPending || (last && move.isPending)}
+        onPress={() => void (last ? finish() : advance())}
       />
     </>}
   >

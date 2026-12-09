@@ -395,6 +395,7 @@ test('pm_list_sessions lists one line per session with linked project titles', a
   const lines = linesOf(out);
   expect(lines).toHaveLength(2);
   const claude = lines.find((l) => l.includes('aaaa1111'))!;
+  expect(claude).toContain('s:aaaa1111');
   expect(claude).toContain('laptop');
   expect(claude).toContain('claude');
   expect(claude).toContain('working');
@@ -403,6 +404,7 @@ test('pm_list_sessions lists one line per session with linked project titles', a
   expect(claude).toContain('项目乙');
   expect(claude).not.toContain('被删的项目');
   const codex = lines.find((l) => l.includes('bbbb2222'))!;
+  expect(codex).toContain('s:bbbb2222');
   expect(codex).toContain('desk');
   expect(codex).toContain('codex');
   expect(codex).toContain('ended');
@@ -481,14 +483,16 @@ test('pm_report with a resolvable session_hint stores under that session', async
 
   // the full key
   await call('pm_report', { text: '按完整键', session_hint: 'claude:aaaa1111xxxxyyyy' });
-  // the short id shown by pm_list_sessions
+  // the short id shown by pm_list_sessions (bare or canonical s:<short_id> address)
   await call('pm_report', { text: '按短 ID', session_hint: 'bbbb2222' });
+  await call('pm_report', { text: '按地址', session_hint: 's:bbbb2222' });
   // a unique prefix of the native id
   await call('pm_report', { text: '按前缀', session_hint: 'aaaa11' });
 
   expect(reportChunks().map((c) => [c.session_key, c.text])).toEqual([
     ['claude:aaaa1111xxxxyyyy', '按完整键'],
     ['codex:bbbb2222xxxxyyyy', '按短 ID'],
+    ['codex:bbbb2222xxxxyyyy', '按地址'],
     ['claude:aaaa1111xxxxyyyy', '按前缀'],
   ]);
 });

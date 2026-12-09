@@ -7,6 +7,8 @@ export type LlmRole = 'digest' | 'curate' | 'restage';
 export type LlmCall = {
   role: LlmRole;
   model: string;
+  /** Optional provider-specific reasoning effort / thinking option ID; omitted uses the model default. */
+  effort?: string;
   system: string;
   prompt: string;
   /** JSON schema for structured output; the result lands in `LlmResult.structured`. */

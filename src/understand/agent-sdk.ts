@@ -166,6 +166,10 @@ export function buildQueryOptions(
     env.ANTHROPIC_API_KEY = credential.key;
   }
   options.env = env;
+  if (call.effort) {
+    if (call.effort === 'off') options.thinking = { type: 'disabled' };
+    else options.effort = call.effort as SdkQueryOptions['effort'];
+  }
   if (call.outputSchema) options.outputFormat = { type: 'json_schema', schema: call.outputSchema };
   if (call.tools && call.tools.length > 0) {
     const sdkTools = call.tools.map((def) =>

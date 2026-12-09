@@ -482,9 +482,28 @@ describe('Client React Native compatibility and Models UI contracts', () => {
     expect(modelsSource).toContain('More providers (${disabledProviders.length})');
 
     // ModelPicker carries direct per-role live testing, hides the inactive legacy `restage` role,
-    // runs Steward tests in tool-only `steward` mode, and allows manual custom model ID entry when `/models` fails.
+    // runs Steward tests in tool-only `steward` mode, renders an inline Effort selector only when the model advertises options,
+    // and allows manual custom model ID entry when `/models` fails.
+    const { formatEffortLabel, reconcileEffortForModel } = await import(/* @vite-ignore */ modelsPath) as {
+      formatEffortLabel(id: string, label?: string): string;
+      reconcileEffortForModel(
+        currentEffort: string | undefined,
+        nextModel: { effortOptions?: Array<{ id: string; label: string }> } | undefined,
+      ): string | undefined;
+    };
+    expect(formatEffortLabel('low', 'low')).toBe('Low');
+    expect(formatEffortLabel('xhigh', 'xhigh')).toBe('Extra High');
+    expect(formatEffortLabel('xhigh', 'Extra')).toBe('Extra');
+    expect(formatEffortLabel('ultra', 'ultra')).toBe('Ultra');
+    expect(reconcileEffortForModel('high', { effortOptions: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] })).toBe('high');
+    expect(reconcileEffortForModel('xhigh', { effortOptions: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] })).toBeUndefined();
+    expect(reconcileEffortForModel('high', {})).toBeUndefined();
+    expect(reconcileEffortForModel(undefined, { effortOptions: [{ id: 'high', label: 'High' }] })).toBeUndefined();
+
     const pickerSection = modelsSource.slice(modelsSource.indexOf('function ModelPicker('));
-    expect(pickerSection).toContain('useProviderProbe(hostId, value.provider, probeVersion, value.model, probeMode)');
+    expect(pickerSection).toContain('useProviderProbe(hostId, value.provider, probeVersion, value.model, probeMode, value.effort)');
+    expect(pickerSection).toContain('const showEffort = effortOptions.length > 0 || Boolean(value.effort);');
+    expect(pickerSection).toContain("panel === 'effort'");
     expect(pickerSection).toContain("provider === 'custom' && catalog.status === 'error'");
     expect(pickerSection).toContain("row.role !== 'restage'");
     expect(pickerSection).toContain('probeMode="steward"');

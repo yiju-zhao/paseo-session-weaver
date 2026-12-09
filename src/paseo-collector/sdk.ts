@@ -1,4 +1,4 @@
-import { isAnalysisWorker } from '../shared/model-settings.ts';
+import { isTaskManagerInternalAgent } from '../shared/model-settings.ts';
 // The thin seam between the Paseo collector and `@getpaseo/client`. Everything else in src/paseo-collector talks to the
 // `PaseoSdk` interface below, so tests inject a fake and the SDK is only loaded (dynamically) when `collect-paseo` runs.
 //
@@ -178,14 +178,14 @@ export async function createPaseoSdk(opts: { url: string; password?: string; con
         page: { limit, ...(cursor ? { cursor } : {}) },
       });
       return {
-        entries: page.entries.filter(e => !isAnalysisWorker(e.agent)).map((e) => ({ agent: toAgent(e.agent), project: e.project })),
+        entries: page.entries.filter(e => !isTaskManagerInternalAgent(e.agent)).map((e) => ({ agent: toAgent(e.agent), project: e.project })),
         nextCursor: page.pageInfo.nextCursor,
         hasMore: page.pageInfo.hasMore,
       };
     },
     async fetchAgent(agentId) {
       const result = await client.agents.ref(agentId).refresh();
-      return result?.agent && !isAnalysisWorker(result.agent) ? toAgent(result.agent) : null;
+      return result?.agent && !isTaskManagerInternalAgent(result.agent) ? toAgent(result.agent) : null;
     },
     async fetchTimeline(agentId, { direction, cursor, limit }) {
       const page = await client.agents.ref(agentId).timeline.refetch({ direction, cursor, limit, projection: 'projected' });
@@ -201,7 +201,7 @@ export async function createPaseoSdk(opts: { url: string; password?: string; con
     },
     async subscribeDirectory(onUpdate, includeBackground) {
       const off = client.agents.subscribe((update) => {
-        if (update.kind === 'upsert' && !isAnalysisWorker(update.agent)) onUpdate({ kind: 'upsert', entry: { agent: toAgent(update.agent), project: update.project ?? null } });
+        if (update.kind === 'upsert' && !isTaskManagerInternalAgent(update.agent)) onUpdate({ kind: 'upsert', entry: { agent: toAgent(update.agent), project: update.project ?? null } });
         else if (update.kind === 'remove') onUpdate({ kind: 'remove', agentId: update.agentId });
       });
       try {

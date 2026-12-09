@@ -7,13 +7,17 @@ import type { PluginServerContext } from '@getpaseo/plugin/server';
 import type { RunningCenter } from '../../src/server/center.ts';
 import type { Settings } from '../../src/server/settings.ts';
 import {
-  canonicalProbeModel, formatPaseoModel, LLM_ROLES, MODEL_PROVIDERS, modelRef, parsePaseoModel, resolveProbeModel,
+  canonicalProbeModel, formatPaseoModel, LLM_ROLES, MODEL_PROVIDERS, modelRef, normalizeEffortOptions, parsePaseoModel, resolveProbeModel,
   type CatalogModel, type ModelProvider,
 } from '../../src/shared/model-settings.ts';
 import { SDK_STRUCTURED_OUTPUT_RETRIES } from '../../src/understand/agent-sdk.ts';
 import { directAccess } from '../../src/understand/api-runner.ts';
 import { exposedToolName } from './analysis-agent.ts';
-import { modelCatalog, modelSettings, workerCheck, type ProbeMode } from '../shared/models.ts';
+import type { PaseoToolsController } from './paseo-tools.ts';
+import {
+  modelCatalog, modelSettings, paseoToolsCliForVersion, paseoToolsConfig, workerCheck,
+  type PaseoToolsState, type ProbeMode,
+} from '../shared/models.ts';
 
 const ROLE_LABEL = { digest: 'Session digest', curate: 'Project curator', restage: 'Stage review' } as const;
 const PASEO_PROVIDER_READY_TIMEOUT_MS = 15_000;
@@ -29,6 +33,7 @@ export type ModelHandlerAccess = {
   currentCenter: () => RunningCenter | undefined;
   isRemoteMode: () => boolean;
   isStopped: () => boolean;
+  paseoTools?: PaseoToolsController;
 };
 
 /** Lists selectable Claude models from Paseo's Claude provider for Anthropic login / setup-token mode. */
@@ -40,7 +45,11 @@ export async function listPaseoClaudeModels(local: PaseoModelHost): Promise<Cata
   }
   return listed.models
     .filter((model) => model.isSelectable !== false)
-    .map(({ id, label }) => ({ id, label }));
+    .map((model) => ({
+      id: model.id,
+      label: model.label,
+      ...normalizeEffortOptions(model.thinkingOptions, model.defaultThinkingOptionId),
+    }));
 }
 
 /** Lists selectable models across every ready Paseo provider configured on this host. */
@@ -68,7 +77,12 @@ export async function listPaseoModels(local: PaseoModelHost): Promise<CatalogMod
       if (seen.has(id)) continue;
       seen.add(id);
       const modelLabel = model.label?.trim() || model.id;
-      models.push({ id, label: `${group} · ${modelLabel}`, group });
+      models.push({
+        id,
+        label: `${group} · ${modelLabel}`,
+        group,
+        ...normalizeEffortOptions(model.thinkingOptions, model.defaultThinkingOptionId),
+      });
     }
   }
   if (models.length === 0) {
@@ -79,8 +93,8 @@ export async function listPaseoModels(local: PaseoModelHost): Promise<CatalogMod
 
 export function manageModels(center: RunningCenter, { change }: RpcInput<typeof modelSettings>): RpcOutput<typeof modelSettings> {
   const { settings } = center;
-  if (change?.kind === 'model') settings.setSelection(change.role, { provider: change.provider, model: change.model });
-  if (change?.kind === 'steward') settings.setStewardModel({ provider: change.provider, model: change.model });
+  if (change?.kind === 'model') settings.setSelection(change.role, { provider: change.provider, model: change.model, ...(change.effort ? { effort: change.effort } : {}) });
+  if (change?.kind === 'steward') settings.setStewardModel({ provider: change.provider, model: change.model, ...(change.effort ? { effort: change.effort } : {}) });
   if (change?.kind === 'provider') settings.setProvider(change.provider, { enabled: change.enabled, account: change.account, baseUrl: change.baseUrl });
   if (change?.kind === 'secret') {
     if (change.value === undefined) settings.removeSecret(change.slot);
@@ -139,20 +153,67 @@ export async function probeModel(center: RunningCenter, provider: ModelProvider,
   });
 }
 
+async function diagnosePaseoMissingTool(
+  baseMessage: string,
+  paseoModelId: string,
+  readPaseoTools?: () => Promise<PaseoToolsState>,
+): Promise<Probe> {
+  if (!readPaseoTools) return { status: 'failed', message: baseMessage };
+  let state: PaseoToolsState | null = null;
+  try {
+    state = await readPaseoTools();
+  } catch {
+    state = null;
+  }
+  if (state?.status === 'disabled') {
+    return {
+      status: 'failed',
+      hint: 'paseo_tools_disabled',
+      cliCommand: state.cliCommand,
+      message: `${baseMessage} Paseo tools are currently off on this host — enable “Paseo tools” in Paseo Host Settings or run \`${state.cliCommand}\`.`,
+    };
+  }
+  if (state?.status === 'mcp_disabled') {
+    return {
+      status: 'failed',
+      hint: 'paseo_mcp_disabled',
+      cliCommand: state.cliCommand,
+      message: `${baseMessage} Paseo MCP is disabled on this host (daemon.mcp.enabled is false). Enable it in ~/.paseo/config.json and restart Paseo.`,
+    };
+  }
+  if (!state || state.status === 'unavailable') {
+    return {
+      status: 'failed',
+      message: `${baseMessage} No tool callback was received — verify “Enable Paseo tools” is on in Paseo Host Settings (CLI: \`paseo daemon config set daemon.tools.enabled true\` on Paseo >= 0.19, or \`paseo daemon config set daemon.mcp.injectIntoAgents true\` on 0.17–0.18).`,
+    };
+  }
+  if (parsePaseoModel(paseoModelId).provider === 'opencode') {
+    return {
+      status: 'failed',
+      message: `${baseMessage} Paseo tools are enabled on this host, but OpenCode did not call the probe tool — confirm OpenCode >= 2.0.10 and that this model supports tool calling.`,
+    };
+  }
+  return { status: 'failed', message: baseMessage };
+}
+
 /** Runs the synthetic tool call every provider gets as its test, matching either structured analysis or Steward's tool+reply flow. */
 export async function testProvider(
   center: RunningCenter,
   provider: ModelProvider,
   model?: string,
   mode: ProbeMode = 'analysis',
+  readPaseoTools?: () => Promise<PaseoToolsState>,
+  effort?: string,
 ): Promise<Probe> {
   const catalog = await center.catalog.list(provider);
+  const selections = Object.values(center.settings.selections());
+  const steward = center.settings.stewardModel();
   const chosen = resolveProbeModel({
     provider,
     model,
     models: catalog.models,
-    selections: Object.values(center.settings.selections()),
-    steward: center.settings.stewardModel(),
+    selections,
+    steward,
   });
   if (!chosen) {
     if (catalog.status === 'error' || catalog.status === 'unconfigured') {
@@ -163,6 +224,15 @@ export async function testProvider(
     }
     return { status: 'failed', message: 'No model to test with. Load the provider’s models first.' };
   }
+  const trimmedEffort = effort?.trim() || undefined;
+  let effectiveEffort = trimmedEffort;
+  if (!effectiveEffort && !model?.trim()) {
+    const roleMatch = selections.find((sel) => sel.provider === provider);
+    if (roleMatch) effectiveEffort = roleMatch.effort;
+    else if (provider === 'paseo' && canonicalProbeModel('paseo', chosen.id) === formatPaseoModel(steward.provider, steward.model)) {
+      effectiveEffort = steward.effort;
+    }
+  }
   const token = randomUUID();
   // Paseo runs the probe through one of its own providers, which may expose the tool under another name.
   const probeTool = provider === 'paseo' ? exposedToolName(parsePaseoModel(chosen.id).provider, 'read_probe') : 'read_probe';
@@ -172,6 +242,7 @@ export async function testProvider(
     const result = await center.run({
       role: 'digest',
       model: modelRef({ provider, model: chosen.id }),
+      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
       maxTurns: PROBE_MAX_TURNS,
       timeoutMs: PROBE_TIMEOUT_MS,
       system: `This is a synthetic Steward connection test. Call ${probeTool} to get the verification token, then reply with that exact token.`,
@@ -187,10 +258,17 @@ export async function testProvider(
       }],
     });
     if (!result.ok) {
+      if (provider === 'paseo' && !toolCalled) {
+        return diagnosePaseoMissingTool(result.message, chosen.id, readPaseoTools);
+      }
       return { status: 'failed', message: result.message };
     }
     if (!toolCalled) {
-      return { status: 'failed', message: `${chosen.label} replied without calling its tool.` };
+      const base = `${chosen.label} replied without calling its tool.`;
+      if (provider === 'paseo') {
+        return diagnosePaseoMissingTool(base, chosen.id, readPaseoTools);
+      }
+      return { status: 'failed', message: base };
     }
     if (!result.text.includes(token)) {
       return { status: 'failed', message: `${chosen.label} called its tool but did not return the test token.` };
@@ -201,6 +279,7 @@ export async function testProvider(
   const result = await center.run({
     role: 'digest',
     model: modelRef({ provider, model: chosen.id }),
+    ...(effectiveEffort ? { effort: effectiveEffort } : {}),
     maxTurns: PROBE_MAX_TURNS,
     timeoutMs: PROBE_TIMEOUT_MS,
     system: `This is a synthetic connection test. Read the token using ${probeTool}, then return it as structured output.`,
@@ -220,11 +299,15 @@ export async function testProvider(
   if (passed) {
     return { status: 'passed', message: `${chosen.label} connected, called its tool and returned a validated result.` };
   }
-  return { status: 'failed', message: result.ok ? `${chosen.label} returned an incorrect test result.` : result.message };
+  const baseMessage = result.ok ? `${chosen.label} returned an incorrect test result.` : result.message;
+  if (provider === 'paseo' && !toolCalled) {
+    return diagnosePaseoMissingTool(baseMessage, chosen.id, readPaseoTools);
+  }
+  return { status: 'failed', message: baseMessage };
 }
 
-function probeKey(provider: ModelProvider, model?: string, mode: ProbeMode = 'analysis'): string {
-  return `${provider}\0${mode}\0${canonicalProbeModel(provider, model)}`;
+function probeKey(provider: ModelProvider, model?: string, mode: ProbeMode = 'analysis', effort?: string): string {
+  return `${provider}\0${mode}\0${canonicalProbeModel(provider, model)}\0${effort?.trim() ?? ''}`;
 }
 
 function affectedProbeInvalidation(
@@ -264,9 +347,15 @@ export function registerModelHandlers(server: Pick<PluginServerContext, 'handle'
   const clearProbes = (provider: ModelProvider, scope: 'all' | 'default'): void => {
     if (scope === 'default') {
       for (const mode of ['analysis', 'steward'] as const) {
-        const key = probeKey(provider, undefined, mode);
-        probes.delete(key);
-        probeEpochs.set(key, ++nextEpoch);
+        const defaultPrefix = `${provider}\0${mode}\0\0`;
+        for (const key of [...probes.keys()]) {
+          if (key.startsWith(defaultPrefix)) probes.delete(key);
+        }
+        for (const key of [...probeEpochs.keys()]) {
+          if (key.startsWith(defaultPrefix)) probeEpochs.set(key, ++nextEpoch);
+        }
+        const baseKey = probeKey(provider, undefined, mode);
+        probeEpochs.set(baseKey, ++nextEpoch);
       }
       return;
     }
@@ -280,17 +369,19 @@ export function registerModelHandlers(server: Pick<PluginServerContext, 'handle'
     providerEpochs.set(provider, ++nextEpoch);
   };
 
-  server.handle(workerCheck, ({ provider, model, mode, start }) => {
+  server.handle(workerCheck, ({ provider, model, effort, mode, start }) => {
     const center = syncCenter();
     const effectiveMode: ProbeMode = mode ?? 'analysis';
-    const key = probeKey(provider, model, effectiveMode);
+    const trimmedEffort = effort?.trim() || undefined;
+    const key = probeKey(provider, model, effectiveMode, trimmedEffort);
     if (start && probes.get(key)?.status !== 'running') {
       if (!center || access.isStopped()) throw new Error('Center unavailable.');
       const epoch = ++nextEpoch;
       const providerEpoch = providerEpochs.get(provider) ?? 0;
       probeEpochs.set(key, epoch);
       const canonical = canonicalProbeModel(provider, model);
-      probes.set(key, { status: 'running', message: canonical ? `Testing ${canonical}…` : 'Starting the test…' });
+      const targetLabel = canonical && trimmedEffort ? `${canonical} (${trimmedEffort})` : canonical;
+      probes.set(key, { status: 'running', message: targetLabel ? `Testing ${targetLabel}…` : 'Starting the test…' });
       const commit = (probe: Probe) => {
         if (
           probeEpochs.get(key) !== epoch
@@ -304,12 +395,38 @@ export function registerModelHandlers(server: Pick<PluginServerContext, 'handle'
         probes.set(key, probe);
       };
       // A failure to run at all is a failed test; the UI polls the outcome from `probes`.
-      testProvider(center, provider, model, effectiveMode).then(
+      const readPaseoTools = access.paseoTools ? () => access.paseoTools!.read() : undefined;
+      testProvider(center, provider, model, effectiveMode, readPaseoTools, trimmedEffort).then(
         commit,
         () => commit({ status: 'failed', message: 'The test could not run.' }),
       );
     }
     return probes.get(key) ?? idleProbe;
+  });
+
+  server.handle(paseoToolsConfig, async ({ action }): Promise<PaseoToolsState> => {
+    if (access.isRemoteMode()) {
+      return {
+        status: 'unavailable',
+        daemonVersion: null,
+        ...paseoToolsCliForVersion(null),
+        message: 'Paseo tools are configured on the primary Host Mode machine.',
+      };
+    }
+    if (!access.paseoTools) {
+      return {
+        status: 'unavailable',
+        daemonVersion: null,
+        ...paseoToolsCliForVersion(null),
+        message: 'Paseo daemon config access is unavailable.',
+      };
+    }
+    if (action === 'enable') {
+      const next = await access.paseoTools.enable();
+      if (next.status === 'enabled') clearProbes('paseo', 'all');
+      return next;
+    }
+    return access.paseoTools.read();
   });
 
   server.handle(modelSettings, (input) => {

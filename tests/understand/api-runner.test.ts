@@ -206,3 +206,26 @@ test('direct access needs the key, and a base URL for a custom endpoint', () => 
   expect(directAccess(settings({}, { custom: key }), 'custom')).toEqual({ problem: 'The custom endpoint has no base URL.' });
   expect(directAccess(settings({ custom: { enabled: true, baseUrl: 'https://api.example.com/v4/' } }, { custom: key }), 'custom')).toEqual({ key, baseUrl: 'https://api.example.com/v4/' });
 });
+
+test('Anthropic API runner forwards effort via output_config, enables adaptive thinking for xhigh/max, and disables thinking for off', async () => {
+  const okAnswer = { content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } };
+
+  const defaultRun = api([okAnswer], grant(ENDPOINTS.anthropic));
+  await defaultRun.run(call({ model: 'anthropic/claude-opus-5-5', tools: [], outputSchema: undefined }));
+  expect(defaultRun.requests[0].body).not.toHaveProperty('output_config');
+  expect(defaultRun.requests[0].body).not.toHaveProperty('thinking');
+
+  const mediumRun = api([okAnswer], grant(ENDPOINTS.anthropic));
+  await mediumRun.run(call({ model: 'anthropic/claude-opus-5-5', effort: 'medium', tools: [], outputSchema: undefined }));
+  expect(mediumRun.requests[0].body).toMatchObject({ output_config: { effort: 'medium' } });
+  expect(mediumRun.requests[0].body).not.toHaveProperty('thinking');
+
+  const maxRun = api([okAnswer], grant(ENDPOINTS.anthropic));
+  await maxRun.run(call({ model: 'anthropic/claude-opus-5-5', effort: 'max', tools: [], outputSchema: undefined }));
+  expect(maxRun.requests[0].body).toMatchObject({ output_config: { effort: 'max' }, thinking: { type: 'adaptive' } });
+
+  const offRun = api([okAnswer], grant(ENDPOINTS.anthropic));
+  await offRun.run(call({ model: 'anthropic/claude-opus-5-5', effort: 'off', tools: [], outputSchema: undefined }));
+  expect(offRun.requests[0].body).toMatchObject({ thinking: { type: 'disabled' } });
+  expect(offRun.requests[0].body).not.toHaveProperty('output_config');
+});

@@ -8,8 +8,13 @@ The Session Weaver plugin runs inside your Paseo daemon to passively collect ses
 
 ## Requirements & Installation
 
-- **Paseo**: `>= 0.17.0`
+- **Paseo**: `>= 0.17.0` (if using OpenCode via Paseo, **OpenCode `>= 2.0.10`** is also required)
 - **Node.js**: `>= 26` (uses built-in `node:sqlite`)
+- **Paseo agent tools enabled** (for **Paseo** analysis models and **Ask Steward**): Enabled automatically by default when you complete the Host Mode Setup Wizard (and available as a one-click **Enable** button + test diagnostic in **Settings → Models**). You can also enable it manually in two ways:
+  1. **Paseo App UI**: Open Paseo **Host Settings** → turn on **Enable Paseo tools**.
+  2. **Paseo CLI** (depends on Paseo version):
+     - Paseo `>= 0.19.0`: `paseo daemon config set daemon.tools.enabled true` (legacy `daemon.mcp.injectIntoAgents` remains a compatibility alias)
+     - Paseo `0.17.0 – 0.18.2`: `paseo daemon config set daemon.mcp.injectIntoAgents true` (`daemon.tools.enabled` is not available yet)
 
 ### Build & Install from a Local Checkout
 

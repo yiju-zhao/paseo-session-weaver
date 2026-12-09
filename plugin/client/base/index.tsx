@@ -3,7 +3,8 @@ import type { PluginClientContext, PluginScreenProps } from '@getpaseo/plugin/cl
 import type { ComponentType } from 'react';
 
 import { SESSION_WEAVER_ICON } from '../brand.ts';
-import { StewardHost, StewardThreads } from '../steward.tsx';
+import type { StewardLayoutMode } from '../steward-store.ts';
+import { StewardHost } from '../steward.tsx';
 
 import { SCREENS } from './address.ts';
 import { BaseSurface } from './data.ts';
@@ -27,14 +28,28 @@ export function registerBaseScreens(
   client: Pick<PluginClientContext, 'addScreen' | 'addCommandCenterItem' | 'openScreen' | 'openSettings' | 'addWorkspacePanel' | 'addComposerPill' | 'openPanel' | 'paseo'> &
     Partial<Pick<PluginClientContext, 'composers'>>,
 ): PluginCleanup[] {
-  const screen = (id: string, title: string, Content: ComponentType<Pick<PluginScreenProps, 'params'>>, defaultSteward?: string): PluginCleanup => client.addScreen({
+  const screen = (
+    id: string,
+    title: string,
+    Content: ComponentType<Pick<PluginScreenProps, 'params'>>,
+    stewardOptions?: { defaultOpen?: boolean; defaultLayoutMode?: StewardLayoutMode },
+  ): PluginCleanup => client.addScreen({
     id, title, Component: (props) => {
       const surface = { ...props, openScreen: client.openScreen, openSettings: client.openSettings };
-      return <BaseSurface surface={surface}><StewardThreads>
-        <StewardHost active request={props.params.steward ?? defaultSteward} projectId={props.params.projectId} projectTitle={props.params.projectTitle} openSource={client.openScreen}>
+      return <BaseSurface surface={surface}>
+        <StewardHost
+          active
+          namespace={props.host.id}
+          request={props.params.steward}
+          defaultOpen={stewardOptions?.defaultOpen}
+          defaultLayoutMode={stewardOptions?.defaultLayoutMode}
+          projectId={props.params.projectId}
+          projectTitle={props.params.projectTitle}
+          openSource={client.openScreen}
+        >
           <Content params={props.params} />
         </StewardHost>
-      </StewardThreads></BaseSurface>;
+      </BaseSurface>;
     },
   });
   return [
@@ -42,7 +57,7 @@ export function registerBaseScreens(
     screen(SCREENS.review, 'Weekly review', Review),
     screen(SCREENS.project, 'Project', Project),
     screen(SCREENS.record, 'Record', RecordOrSession),
-    screen('ask-steward', 'Ask Steward', Home, 'open'),
+    screen('ask-steward', 'Ask Steward', Home, { defaultOpen: true, defaultLayoutMode: 'workbench' }),
     ...registerSessionMap(client),
     client.addCommandCenterItem({
       id: 'open-base', title: 'Open Session Weaver', context: 'global', icon: SESSION_WEAVER_ICON, onSelect: ({ openScreen }) => openScreen({ screenId: SCREENS.home }),

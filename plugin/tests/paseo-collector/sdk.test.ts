@@ -2,7 +2,7 @@ import { createPaseoClient } from '@getpaseo/client';
 import { openSource } from '../../server/route.ts';
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
-import { isLoaded, nativeSessionId } from '../../server/collector/sdk.ts';
+import { isLoaded, nativeSessionId, agentReads } from '../../server/collector/sdk.ts';
 import type { AgentSnapshot, DirectoryEntry, TimelinePage } from '../../server/collector/sdk.ts';
 
 const fixture = <T>(name: string): T => JSON.parse(readFileSync(new URL(`../fixtures/paseo/${name}`, import.meta.url), 'utf8')) as T;
@@ -65,6 +65,56 @@ describe('fixtures captured from daemon 0.15.0', () => {
       (e) => e.item.type === 'tool_call' && (e.item.detail as { type: string }).type === 'shell',
     );
     expect(typeof (codexShell!.item.detail as { exitCode?: number }).exitCode).toBe('number');
+  });
+
+  test('agentReads excludes both analysis workers and Ask Steward agents from collection', async () => {
+    const base = directory.entries[0]!.agent;
+    const normal = { ...base, id: 'agent-user', labels: {} };
+    const analysis = { ...base, id: 'agent-analysis', labels: { 'task-manager/role': 'analysis' } };
+    const steward = { ...base, id: 'agent-steward', labels: { 'task-manager/role': 'steward', 'task-manager/project': 'p_1' } };
+    const byId = new Map([
+      [normal.id, normal],
+      [analysis.id, analysis],
+      [steward.id, steward],
+    ]);
+    let dirListener: ((u: unknown) => void) | undefined;
+    const reads = agentReads({
+      list: async (opts?: { subscribe?: unknown }) => ({
+        requestId: 'r1',
+        entries: [
+          { agent: normal, project: null },
+          { agent: analysis, project: null },
+          { agent: steward, project: null },
+        ],
+        pageInfo: { nextCursor: null, hasMore: false },
+        ...(opts?.subscribe ? { subscriptionId: 'sub1', subscription: { ready: Promise.resolve(), release: async () => {} } } : {}),
+      }),
+      ref: (id: string) => ({
+        refresh: async () => (byId.has(id) ? { agent: byId.get(id), project: null } : null),
+        timeline: { refetch: async () => { throw new Error('unused'); }, subscribe: () => { throw new Error('unused'); } },
+      }),
+      subscribe: (handler: (u: unknown) => void) => {
+        dirListener = handler;
+        return () => { dirListener = undefined; };
+      },
+    } as unknown as Parameters<typeof agentReads>[0]);
+
+    const listed = await reads.listAgents({ limit: 10, includeArchived: false, includeBackground: true });
+    expect(listed.entries.map((e) => e.agent.id)).toEqual(['agent-user']);
+
+    expect((await reads.fetchAgent('agent-user'))?.id).toBe('agent-user');
+    expect(await reads.fetchAgent('agent-analysis')).toBeNull();
+    expect(await reads.fetchAgent('agent-steward')).toBeNull();
+
+    const received: string[] = [];
+    const unsub = await reads.subscribeDirectory((u) => {
+      if (u.kind === 'upsert') received.push(u.entry.agent.id);
+    }, true);
+    dirListener?.({ kind: 'upsert', agent: normal, project: null });
+    dirListener?.({ kind: 'upsert', agent: analysis, project: null });
+    dirListener?.({ kind: 'upsert', agent: steward, project: null });
+    expect(received).toEqual(['agent-user']);
+    unsub();
   });
 });
 

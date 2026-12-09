@@ -137,3 +137,25 @@ test('The center’s own web UI keeps seeing Claude models and writes them to An
   expect(center.settings.view().models).toEqual({ digest: 'openai/gpt-5.5', curate: 'claude-sonnet-5-5', restage: 'claude-sonnet-5-5' });
   expect(center.settings.setModels({ digest: 'claude-haiku-5-5', curate: 'openai/gpt-5.5' })).toEqual({ digest: 'claude-haiku-5-5', curate: 'openai/gpt-5.5', restage: 'openai/gpt-5.5' });
 });
+
+test('Role and steward selections persist, validate, inherit, and clear optional effort without altering modelRef.', async () => {
+  const { center } = await open();
+  center.settings.setSelection('curate', { provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'high' });
+  expect(center.settings.selections().curate).toEqual({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'high' });
+  // restage follows curate (including its effort) until set independently.
+  expect(center.settings.selections().restage).toEqual({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'high' });
+  expect(center.settings.references().curate).toBe('paseo/codex/gpt-6.2-sol');
+
+  // Clearing effort omits the key cleanly.
+  center.settings.setSelection('curate', { provider: 'paseo', model: 'codex/gpt-6.2-sol' });
+  expect(center.settings.selections().curate).toEqual({ provider: 'paseo', model: 'codex/gpt-6.2-sol' });
+  expect('effort' in center.settings.selections().curate).toBe(false);
+
+  center.settings.setStewardModel({ provider: 'claude', model: 'claude-opus-5-5', effort: 'xhigh' });
+  expect(center.settings.stewardModel()).toEqual({ provider: 'claude', model: 'claude-opus-5-5', effort: 'xhigh' });
+  center.settings.setStewardModel({ provider: 'claude', model: 'claude-opus-5-5' });
+  expect(center.settings.stewardModel()).toEqual({ provider: 'claude', model: 'claude-opus-5-5' });
+
+  expect(() => center.settings.setSelection('digest', { provider: 'paseo', model: 'claude/claude-opus-5-5', effort: 'bad effort' })).toThrow(SettingsError);
+  expect(() => center.settings.setStewardModel({ provider: 'claude', model: 'claude-opus-5-5', effort: 'bad/effort' })).toThrow(SettingsError);
+});

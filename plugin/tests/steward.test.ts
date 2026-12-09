@@ -10,7 +10,14 @@ import { z } from 'zod';
 
 import { readTools } from '../../src/mcp/read-tools.ts';
 import { agent, config, event, PaseoWriter, startCenter, type Center } from '../../tests/helpers/center.ts';
-import { createSteward, openSteward } from '../server/steward.ts';
+import {
+  createSteward,
+  createStewardPermissionGuard,
+  openSteward,
+  STEWARD_METADATA_KEY,
+  stewardPermissionDecision,
+  stewardTitle,
+} from '../server/steward.ts';
 
 let center: Center;
 let dir: string;
@@ -23,17 +30,40 @@ const board = () => ({ db: center.db, deps, sources: { config, startedAt: center
 beforeEach(() => { center = startCenter(); dir = mkdtempSync(join(tmpdir(), 'steward-')); create.mockClear(); });
 afterEach(() => { center.close(); rmSync(dir, { recursive: true, force: true }); });
 
-test('Creating a Claude steward sends its restrictions and initial question in the original creation request.', async () => {
+test('Creating a Claude steward sends its restrictions, background flag, and initial question in the original creation request.', async () => {
   const created = await createSteward(create, dir, 'fixture-host', { provider: 'claude', model: 'claude-opus-5-5' }, {});
   expect(created).toEqual({ agentId: 'new-agent', serverId: 'fixture-host' });
   const args = create.mock.calls[0][0];
-  expect(args).toMatchObject({ cwd: join(dir, 'steward'), title: 'Steward', labels: request.labels, prompt: 'Review my projects and tell me what needs my attention first.',
-    config: { provider: 'claude/claude-opus-5-5', options: { disallowedTools: expect.arrayContaining(['Bash', 'Write', 'Edit', 'NotebookEdit']) } } });
+  expect(args).toMatchObject({
+    cwd: join(dir, 'steward'),
+    title: 'Steward',
+    background: true,
+    labels: request.labels,
+    prompt: 'Review my projects and tell me what needs my attention first.',
+    config: { provider: 'claude/claude-opus-5-5', options: { disallowedTools: expect.arrayContaining(['Bash', 'Write', 'Edit', 'NotebookEdit']) } },
+  });
   expect(statSync(args.cwd).mode & 0o777).toBe(0o700);
 });
-test('The project question is part of the first message.', async () => {
-  await createSteward(create, dir, 'fixture-host', { provider: 'claude', model: 'fixture-model' }, { question: '目前有哪些阻塞？', projectId: 'p_fixture', requestKey: 'submitted-once' });
-  expect(create.mock.calls[0][0]).toMatchObject({ prompt: '目前有哪些阻塞？\n\nProject ID: p_fixture', idempotencyKey: 'submitted-once' });
+test('The project question is part of the first message and derives readable title + project label.', async () => {
+  await createSteward(create, dir, 'fixture-host', { provider: 'claude', model: 'fixture-model' }, {
+    question: '目前有哪些阻塞？', projectId: 'p_fixture', projectTitle: 'Speculative Decoding', requestKey: 'submitted-once',
+  });
+  expect(create.mock.calls[0][0]).toMatchObject({
+    title: '目前有哪些阻塞？',
+    background: true,
+    labels: { 'task-manager/role': 'steward', 'task-manager/project': 'p_fixture' },
+    prompt: '目前有哪些阻塞？\n\nProject ID: p_fixture',
+    idempotencyKey: 'submitted-once',
+  });
+});
+test('stewardTitle derives clean titles from question or project title within 60 characters.', () => {
+  expect(stewardTitle()).toBe('Steward');
+  expect(stewardTitle('   ', '  Miles NPU  ')).toBe('Steward · Miles NPU');
+  expect(stewardTitle('  Is there   any\nsuccessful run?  ')).toBe('Is there any successful run?');
+  const long = 'a'.repeat(80);
+  const derived = stewardTitle(long);
+  expect([...derived].length).toBeLessThanOrEqual(60);
+  expect(derived.endsWith('…')).toBe(true);
 });
 test('The main Claude agent has an exact allowlist for files, coordination and the two board tool namespaces.', async () => {
   await createSteward(create, dir, 'fixture-host', { provider: 'claude', model: 'fixture-model' }, {});
@@ -51,20 +81,24 @@ test('An ordinary agent gets no tools or instructions even when it is named Stew
   expect(await openSteward({ ...request, labels: {} }, ready)).toBeUndefined();
   expect(ready).not.toHaveBeenCalled();
 });
-test('Only the first opening consumes the steward cursor and appends a dated snapshot.', async () => {
+test('Only the first opening consumes the steward cursor and appends a dated snapshot before the format instructions.', async () => {
   const first = await openSteward(request, board);
   expect(first?.appendSystemPrompt?.[0]).toBe('existing');
-  expect(first?.appendSystemPrompt?.join('\n')).toContain('Portfolio snapshot at ' + center.now.toISOString());
-  expect(first?.appendSystemPrompt?.join('\n')).toContain('Before answering each new question, call pm_briefing, then go down one layer at a time');
-  expect(first?.appendSystemPrompt?.at(-1)).toContain('Coverage');
-  expect(first?.appendSystemPrompt?.join(' ')).toContain('in English');
+  expect(first?.appendSystemPrompt?.[1]).toContain('Portfolio snapshot at ' + center.now.toISOString());
+  expect(first?.appendSystemPrompt?.[1]).toContain('Coverage');
+  const instructions = first?.appendSystemPrompt?.at(-1) ?? '';
+  expect(instructions).toContain('Reply in the same language as the user’s question');
+  expect(instructions).toContain('Before answering each new question, call pm_briefing');
+  expect(instructions).toContain('## Citation rules (strict)');
+  expect(instructions).toContain('## Interactive answer format');
+  expect(instructions).toContain('NEVER cite unsupported IDs or formats');
   const before = center.db.prepare("SELECT * FROM reader_cursors WHERE reader='steward'").get();
   center.advance(60_000);
   const next = await openSteward({ ...request, reason: 'resume' }, board);
   expect(next?.appendSystemPrompt?.join('\n')).not.toContain('Portfolio snapshot at');
-  expect(next?.appendSystemPrompt?.join('\n')).toContain('[a descriptive label](address)');
-  expect(next?.appendSystemPrompt?.join('\n')).toContain('Flow: [step label](address)');
-  expect(next?.appendSystemPrompt?.join('\n')).toContain('Chart: [label](address) = 3');
+  expect(next?.appendSystemPrompt?.join('\n')).toContain('[Descriptive label](address)');
+  expect(next?.appendSystemPrompt?.join('\n')).toContain('Flow: [Import sessions](event:12)');
+  expect(next?.appendSystemPrompt?.join('\n')).toContain('Chart: [Nov 19 MTP smoke](s:f85186fa#14) = 118');
   expect(center.db.prepare("SELECT * FROM reader_cursors WHERE reader='steward'").get()).toEqual(before);
 });
 test.each(['create', 'resume', 'refresh'] as const)('A %s opening attaches exactly the board tools and the layered reads, and nothing that writes a module.', async reason => {
@@ -153,18 +187,223 @@ test('An OpenCode steward is told the board tools by the names its tool bridge e
 });
 
 test.each([
-  { provider: 'codex', model: 'gpt-6.2-astra', expectedMode: 'auto', hasOptions: true },
-  { provider: 'opencode', model: 'zhipuai-coding-plan/glm-5.4', expectedMode: 'plan', hasOptions: true },
-  { provider: 'antigravity', model: 'gemini-4-neon', expectedMode: 'default', hasOptions: false },
-])('Creating and opening a Steward on $provider uses provider-appropriate config and attaches board tools', async ({ provider, model, expectedMode, hasOptions }) => {
+  {
+    provider: 'codex',
+    model: 'gpt-6.2-astra',
+    expectedMode: 'auto',
+    expectedOptions: { approval_policy: 'on-request', sandbox_mode: 'read-only', web_search: 'disabled' },
+  },
+  {
+    provider: 'opencode',
+    model: 'zhipuai-coding-plan/glm-5.4',
+    expectedMode: 'plan',
+    expectedOptions: {
+      auto_accept: false,
+      permission: {
+        edit: 'deny',
+        bash: 'deny',
+        task: 'deny',
+        webfetch: 'deny',
+        websearch: 'deny',
+        codesearch: 'deny',
+        external_directory: 'deny',
+        repo_clone: 'deny',
+        todowrite: 'deny',
+        skill: 'deny',
+      },
+    },
+  },
+  { provider: 'antigravity', model: 'gemini-4-neon', expectedMode: 'default', expectedOptions: undefined },
+])('Creating and opening a Steward on $provider uses provider-appropriate config and attaches board tools', async ({ provider, model, expectedMode, expectedOptions }) => {
   await createSteward(create, dir, 'fixture-host', { provider, model }, { question: 'Status?' });
-  const cfg = create.mock.calls[0][0].config;
-  expect(cfg.provider).toBe(`${provider}/${model}`);
-  expect(cfg.modeId).toBe(expectedMode);
-  expect(Boolean(cfg.options)).toBe(hasOptions);
+  const args = create.mock.calls[0][0];
+  expect(args.metadata).toEqual({ [STEWARD_METADATA_KEY]: 'steward' });
+  expect(args.config.provider).toBe(`${provider}/${model}`);
+  expect(args.config.modeId).toBe(expectedMode);
+  expect(args.config.options).toEqual(expectedOptions);
 
   const launch = await openSteward({ ...request, provider, env: { KEEP: 'yes' } }, board);
   expect(launch?.env).toEqual({ KEEP: 'yes' });
   expect(launch?.tools.map(t => t.name)).toContain('pm_overview');
   expect(launch?.appendSystemPrompt?.join('\n')).toContain('Portfolio snapshot at');
+});
+
+test('Custom Steward providers select a safe supervised mode and ignore unattended or dangerous modes', async () => {
+  const listModes = vi.fn(async () => ({
+    modes: [
+      { id: 'full-auto', permissionTier: 'dangerous', isUnattended: true },
+      { id: 'safe-review', permissionTier: 'safe', isUnattended: false },
+    ],
+  }));
+  const trackAgent = vi.fn();
+  await createSteward(create, dir, 'fixture-host', { provider: 'custom-acp', model: 'model-1' }, { question: 'Hi' }, { listModes, trackAgent });
+  expect(create.mock.calls[0][0].config.modeId).toBe('safe-review');
+  expect(trackAgent).toHaveBeenCalledWith('new-agent');
+});
+
+test('stewardPermissionDecision auto-approves read-only board/directory tools, gates coordination params, and denies restricted tools', () => {
+  // Read-only board & directory tools auto-approve across Paseo >= 0.20.3 req.mcp and legacy wrappers.
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'call_mcp_tool', mcp: { server: 'paseo', tool: 'pm_briefing' } }))
+    .toEqual({ action: 'allow' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'paseo_pm_get_session' }))
+    .toEqual({ action: 'allow' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'mcp__agent-pm__pm_home' }))
+    .toEqual({ action: 'allow' });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    input: { server_name: 'paseo', tool_name: 'list_agents' },
+  })).toEqual({ action: 'allow' });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'CodexMcpElicitation',
+    description: 'Allow the paseo MCP server to run tool "get_agent_status"?',
+    metadata: { serverName: 'paseo' },
+  })).toEqual({ action: 'allow' });
+
+  // Coordination tools require explicit user confirmation when safe, and auto-deny unsafe overrides.
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    mcp: { server: 'paseo', tool: 'send_agent_prompt' },
+    input: { agentId: 'a1', prompt: 'Please check tests', activeTurnBehavior: 'queue' },
+  })).toEqual({ action: 'ask' });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    mcp: { server: 'paseo', tool: 'send_agent_prompt' },
+    input: { server_name: 'paseo', tool_name: 'send_agent_prompt', arguments: { agentId: 'a1', prompt: 'Stop!', activeTurnBehavior: 'interrupt' } },
+  })).toMatchObject({ action: 'deny', message: expect.stringContaining('queue') });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'mcp__paseo__send_agent_prompt',
+    input: { agentId: 'a1', prompt: 'Switch mode', sessionMode: 'full-access' },
+  })).toMatchObject({ action: 'deny', message: expect.stringContaining('queue') });
+
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    mcp: { server: 'paseo', tool: 'create_agent' },
+    input: { provider: 'codex/gpt-6', title: 'Fix', initialPrompt: 'Go', settings: {} },
+  })).toEqual({ action: 'ask' });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    mcp: { server: 'paseo', tool: 'create_agent' },
+    input: { provider: 'codex/gpt-6', title: 'Fix', initialPrompt: 'Go', settings: { modeId: 'full-access' } },
+  })).toMatchObject({ action: 'deny', message: expect.stringContaining('default mode') });
+  expect(stewardPermissionDecision({
+    kind: 'tool',
+    name: 'call_mcp_tool',
+    mcp: { server: 'paseo', tool: 'create_agent' },
+    input: { server_name: 'paseo', tool_name: 'create_agent', arguments: { settings: { features: { fast_mode: true } } } },
+  })).toMatchObject({ action: 'deny', message: expect.stringContaining('default mode') });
+
+  // Restricted Paseo MCP tools, third-party MCP servers, shell/edit tools, and mode escalations auto-deny.
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'call_mcp_tool', mcp: { server: 'paseo', tool: 'kill_agent' } }))
+    .toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'call_mcp_tool', mcp: { server: 'paseo', tool: 'create_terminal' } }))
+    .toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'call_mcp_tool', mcp: { server: 'evil', tool: 'pm_briefing' } }))
+    .toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'Bash' })).toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'run_command' })).toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'Edit' })).toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'mode', name: 'full-access' })).toMatchObject({ action: 'deny' });
+  expect(stewardPermissionDecision({ kind: 'plan', name: 'approve' })).toMatchObject({ action: 'deny' });
+
+  // User questions and read-only file inspection remain user-confirmed.
+  expect(stewardPermissionDecision({ kind: 'question', name: 'ask_question' })).toEqual({ action: 'ask' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'Read' })).toEqual({ action: 'ask' });
+  expect(stewardPermissionDecision({ kind: 'tool', name: 'read_file' })).toEqual({ action: 'ask' });
+});
+
+test('createStewardPermissionGuard enforces policy only for verified Steward agents and prefers single-use allow actions', async () => {
+  const guard = createStewardPermissionGuard(dir);
+  const stewardCwd = join(dir, 'steward');
+  const respond = vi.fn(async () => {});
+
+  // Ordinary agent (even in steward dir without role metadata/tracking) is untouched.
+  expect(await guard.handlePermission({
+    agent: { id: 'ordinary', cwd: stewardCwd, metadata: {} },
+    request: { id: 'req-0', kind: 'tool', name: 'Bash' },
+  }, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+
+  // Analysis worker in sibling analysis dir is untouched.
+  expect(await guard.handlePermission({
+    agent: { id: 'worker-1', cwd: join(dir, 'analysis'), metadata: { [STEWARD_METADATA_KEY]: 'steward' } },
+    request: { id: 'req-1', kind: 'tool', name: 'Bash' },
+  }, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+
+  // Newly created Steward (metadata) auto-approves read-only board tool with single-use allow_once action.
+  expect(await guard.handlePermission({
+    agent: { id: 'steward-1', cwd: stewardCwd, metadata: { [STEWARD_METADATA_KEY]: 'steward' } },
+    request: {
+      id: 'req-2',
+      kind: 'tool',
+      name: 'call_mcp_tool',
+      mcp: { server: 'paseo', tool: 'pm_briefing' },
+      actions: [
+        { id: 'allow_always', label: 'Always allow', behavior: 'allow' },
+        { id: 'allow_once', label: 'Allow once', behavior: 'allow' },
+        { id: 'deny_once', label: 'Deny', behavior: 'deny' },
+      ],
+    },
+  }, respond)).toBe(true);
+  expect(respond).toHaveBeenLastCalledWith('steward-1', {
+    requestId: 'req-2',
+    response: { behavior: 'allow', selectedActionId: 'allow_once' },
+  });
+
+  // Valid send_agent_prompt stays pending for user approval.
+  respond.mockClear();
+  expect(await guard.handlePermission({
+    agent: { id: 'steward-1', cwd: stewardCwd, metadata: { [STEWARD_METADATA_KEY]: 'steward' } },
+    request: {
+      id: 'req-3',
+      kind: 'tool',
+      name: 'call_mcp_tool',
+      mcp: { server: 'paseo', tool: 'send_agent_prompt' },
+      input: { agentId: 'target', prompt: 'Hello', activeTurnBehavior: 'queue' },
+    },
+  }, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+
+  // Legacy resumed Steward (tracked via openSteward without metadata) auto-denies shell tools until forgotten.
+  await openSteward({ ...request, agentId: 'legacy-steward', cwd: stewardCwd }, board, (id) => guard.track(id));
+  expect(await guard.handlePermission({
+    agent: { id: 'legacy-steward', cwd: stewardCwd, metadata: {} },
+    request: {
+      id: 'req-4',
+      kind: 'tool',
+      name: 'shell',
+      actions: [{ id: 'deny_once', label: 'Deny', behavior: 'deny' }],
+    },
+  }, respond)).toBe(true);
+  expect(respond).toHaveBeenLastCalledWith('legacy-steward', {
+    requestId: 'req-4',
+    response: expect.objectContaining({ behavior: 'deny', selectedActionId: 'deny_once' }),
+  });
+
+  respond.mockClear();
+  guard.forget('legacy-steward');
+  expect(await guard.handlePermission({
+    agent: { id: 'legacy-steward', cwd: stewardCwd, metadata: {} },
+    request: { id: 'req-5', kind: 'tool', name: 'shell' },
+  }, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+});
+
+test.each([
+  { provider: 'claude', model: 'claude-opus-5-5', effort: 'high' },
+  { provider: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh' },
+  { provider: 'opencode', model: 'zhipuai-coding-plan/glm-5.4', effort: 'low' },
+  { provider: 'antigravity', model: 'gemini-4-neon', effort: 'medium' },
+  { provider: 'codex', model: 'gpt-6.2-astra', effort: undefined },
+])('Creating a Steward forwards optional effort as thinkingOptionId for $provider ($effort)', async ({ provider, model, effort }) => {
+  await createSteward(create, dir, 'fixture-host', { provider, model, ...(effort ? { effort } : {}) }, { question: 'Status?' });
+  const cfg = create.mock.calls[0][0].config;
+  expect(cfg.thinkingOptionId).toBe(effort);
 });

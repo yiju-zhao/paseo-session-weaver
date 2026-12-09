@@ -8,8 +8,13 @@ Session Weaver 插件运行在 Paseo daemon 进程中，用于被动采集会话
 
 ## 环境要求与安装
 
-- **Paseo**：`>= 0.17.0`
+- **Paseo**：`>= 0.17.0`（如通过 Paseo 使用 OpenCode，同时需要 **OpenCode `>= 2.0.10`**）
 - **Node.js**：`>= 26`（使用内置 `node:sqlite`）
+- **开启 Paseo 工具注入**（使用 **Paseo** 分析模型与 **Ask Steward** 时必须开启）：走完 Host Mode 配置向导时默认自动打开，**Settings → Models** 也会自动检测状态、提供一键 **Enable** 并在 **Test** 未收到工具回调时直接提示。也可通过两种方式手动开启：
+  1. **Paseo App 界面**：打开 Paseo **Host Settings** → 开启 **Enable Paseo tools**。
+  2. **Paseo CLI**（不同版本键名不同）：
+     - Paseo `>= 0.19.0`：`paseo daemon config set daemon.tools.enabled true`（旧键 `daemon.mcp.injectIntoAgents` 仍保留兼容映射）
+     - Paseo `0.17.0 ~ 0.18.2`：`paseo daemon config set daemon.mcp.injectIntoAgents true`（尚未引入 `daemon.tools.enabled`）
 
 ### 本地源码构建与安装
 

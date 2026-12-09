@@ -7,6 +7,8 @@ import { Pressable, View } from 'react-native';
 import { chapterAddress } from '../../../src/context/address.ts';
 import { baseRecord, baseSessionMap } from '../../shared/base.ts';
 import { actorLabel, opLabel } from '../labels.ts';
+import { useStewardDock } from '../steward-store.ts';
+import { useOpenSteward } from '../steward.tsx';
 
 import { projectRoute, recordRoute, SCREENS, sessionMapRoute } from './address.ts';
 import { useBase, useBaseQuery, useNow } from './data.ts';
@@ -398,7 +400,9 @@ function recordTitle(address: string, record: Evidence | undefined): string {
 
 /** The record viewer, the screen every evidence address opens on (`recordRoute`). */
 export function RecordScreen({ params }: Pick<PluginScreenProps, 'params'>): ReactElement {
-  const { navigation, openScreen, theme: { colors } } = useBase();
+  const { host, navigation, openScreen, theme: { colors } } = useBase();
+  const dock = useStewardDock(host.id);
+  const openSteward = useOpenSteward();
   const address = params.address;
   const query = useBaseQuery(baseRecord, { address });
   const record = query.data && 'value' in query.data && query.data.value !== null ? query.data.value : undefined;
@@ -416,6 +420,16 @@ export function RecordScreen({ params }: Pick<PluginScreenProps, 'params'>): Rea
       ? { label: project.title, onPress: () => openScreen(projectRoute(project.id)) }
       : { label: 'Projects', onPress: () => openScreen({ screenId: SCREENS.home }) };
   const onOpen = map?.agent && navigation ? () => navigation.openAgent(map.agent!) : undefined;
+  const rightActions = (!dock.open || onOpen) ? <>
+    {!dock.open && (
+      <Button
+        kind="line"
+        label={dock.activeAgentId ? 'Back to Steward' : 'Ask Steward'}
+        onPress={() => openSteward()}
+      />
+    )}
+    {onOpen && <Button kind="primary" label="Open in Paseo ›" onPress={onOpen} />}
+  </> : undefined;
 
   return (
     <Screen
@@ -424,7 +438,7 @@ export function RecordScreen({ params }: Pick<PluginScreenProps, 'params'>): Rea
           back={back}
           title={recordTitle(address, record)}
           meta={record && <ToneChip label={KIND_LABELS[record.kind]} />}
-          right={onOpen && <Button kind="primary" label="Open in Paseo ›" onPress={onOpen} />}
+          right={rightActions}
         />
       }
     >

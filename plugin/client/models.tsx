@@ -11,8 +11,8 @@ import type { ProbeMode } from '../shared/models.ts';
 
 type LlmRole = (typeof LLM_ROLES)[number];
 import {
-  MODELS_POLL_MS, providerProbeVersion, useModelProviders, useProviderProbe,
-  type ModelCatalogEntry, type ModelChange, type ModelProviderState,
+  MODELS_POLL_MS, providerProbeVersion, useModelProviders, usePaseoTools, useProviderProbe,
+  type ModelCatalogEntry, type ModelChange, type ModelProviderState, type PaseoToolsData,
 } from './center-state.ts';
 import {
   SettingsAction, SettingsBadge, SettingsButton, SettingsField, SettingsRow, SettingsSection, SettingsToggle, useSettingsLook,
@@ -50,6 +50,37 @@ function stripGroupPrefix(label: string, group?: string): string {
   if (!group) return label;
   const prefix = group + ' · ';
   return label.startsWith(prefix) ? label.slice(prefix.length) : label;
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  off: 'Off',
+  none: 'None',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+/** Formats a provider-reported effort option label cleanly for buttons and dropdown rows. */
+export function formatEffortLabel(id: string, label?: string): string {
+  const trimmed = label?.trim();
+  if (trimmed && (trimmed !== id || /[A-Z]/.test(trimmed))) return trimmed;
+  const known = EFFORT_LABELS[id.toLowerCase()];
+  if (known) return known;
+  const base = trimmed || id;
+  return base ? base[0]!.toUpperCase() + base.slice(1) : id;
+}
+
+/** Keeps an existing effort choice only when the newly picked model advertises that same option; otherwise resets to default. */
+export function reconcileEffortForModel(
+  currentEffort: string | undefined,
+  nextModel: Pick<CatalogModel, 'effortOptions'> | undefined,
+): string | undefined {
+  if (!currentEffort) return undefined;
+  return nextModel?.effortOptions?.some(opt => opt.id === currentEffort) ? currentEffort : undefined;
 }
 const PLACEHOLDERS = {
   anthropic: 'sk-ant-api03-…', claude_code: 'sk-ant-oat01-…', openai: 'sk-…', gemini: 'AIza…', openrouter: 'sk-or-…', custom: 'API key',
@@ -169,7 +200,10 @@ const ROLE_ABOUT: Partial<Record<LlmRole, string>> = {
 };
 
 /** One role's model. Expands in place to pick a model and includes a direct live Test button for the assigned model. */
-function ModelPicker({ hostId, label, hint, value, sources, probeVersion, probeMode, canTest, saving, save }: {
+function ModelPicker({
+  hostId, label, hint, value, sources, probeVersion, probeMode, canTest, saving, save,
+  paseoTools, enablingPaseoTools, onEnablePaseoTools,
+}: {
   hostId?: string;
   label: string;
   hint: string;
@@ -180,14 +214,32 @@ function ModelPicker({ hostId, label, hint, value, sources, probeVersion, probeM
   canTest: boolean;
   saving: boolean;
   save(selection: ModelSelection): Promise<boolean>;
+  paseoTools?: PaseoToolsData;
+  enablingPaseoTools?: boolean;
+  onEnablePaseoTools?: () => void;
 }) {
   const { colors, font } = useSettingsLook();
-  const [open, setOpen] = useState(false);
+  const [panel, setPanel] = useState<'none' | 'model' | 'effort'>('none');
   const [query, setQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<string | null>(null);
-  const probeState = useProviderProbe(hostId, value.provider, probeVersion, value.model, probeMode);
+  const probeState = useProviderProbe(hostId, value.provider, probeVersion, value.model, probeMode, value.effort);
   const feedback = probeStatus(probeState);
+  const showEnableTools = value.provider === 'paseo'
+    && probeState.started
+    && probeState.probe.data?.hint === 'paseo_tools_disabled'
+    && paseoTools?.status !== 'enabled'
+    && Boolean(onEnablePaseoTools);
   const current = sources.find(source => source.provider === value.provider)?.catalog.models.find(model => sameSelectionModel(value.provider, model.id, value.model));
+  const effortOptions = current?.effortOptions ?? [];
+  const showEffort = effortOptions.length > 0 || Boolean(value.effort);
+  const selectedEffortOption = value.effort ? effortOptions.find(opt => opt.id === value.effort) : undefined;
+  const defaultEffortOption = current?.defaultEffort ? effortOptions.find(opt => opt.id === current.defaultEffort) : undefined;
+  const defaultChoiceLabel = defaultEffortOption
+    ? `Default (${formatEffortLabel(defaultEffortOption.id, defaultEffortOption.label)})`
+    : 'Default';
+  const effortButtonLabel = value.effort
+    ? `Effort: ${formatEffortLabel(value.effort, selectedEffortOption?.label)}`
+    : 'Effort: Default';
   const search = query.trim().toLowerCase();
   const matches = (models: CatalogModel[], activeGroup: string | null) => models.filter(model => {
     if (activeGroup && model.group !== activeGroup) return false;
@@ -196,7 +248,7 @@ function ModelPicker({ hostId, label, hint, value, sources, probeVersion, probeM
       || model.label.toLowerCase().includes(search)
       || (model.group?.toLowerCase().includes(search) ?? false);
   });
-  const choose = (selection: ModelSelection) => void save(selection).then(saved => { if (saved) setOpen(false); });
+  const choose = (selection: ModelSelection) => void save(selection).then(saved => { if (saved) setPanel('none'); });
   const option = { minHeight: 32, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 4 } as const;
   const pillStyle = (active: boolean) => ({
     paddingHorizontal: 8,
@@ -211,14 +263,80 @@ function ModelPicker({ hostId, label, hint, value, sources, probeVersion, probeM
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', maxWidth: '100%' }}>
         <SettingsButton label={`${current?.label ?? value.model} · ${PROVIDERS[value.provider].name}`}
           accessibilityLabel={`${label} model: ${current?.label ?? value.model} on ${PROVIDERS[value.provider].name}`}
-          expanded={open} disabled={saving} onPress={() => setOpen(!open)} />
+          expanded={panel === 'model'} disabled={saving} onPress={() => setPanel(panel === 'model' ? 'none' : 'model')} />
+        {showEffort && (
+          <SettingsButton
+            label={effortButtonLabel}
+            accessibilityLabel={`${label} reasoning effort: ${value.effort ? formatEffortLabel(value.effort, selectedEffortOption?.label) : defaultChoiceLabel}`}
+            expanded={panel === 'effort'}
+            disabled={saving}
+            onPress={() => setPanel(panel === 'effort' ? 'none' : 'effort')}
+          />
+        )}
         <SettingsButton label={probeState.isRunning ? 'Testing…' : 'Test'}
-          accessibilityLabel={`Test ${label} model (${current?.label ?? value.model})`}
+          accessibilityLabel={`Test ${label} model (${current?.label ?? value.model}${value.effort ? `, effort ${value.effort}` : ''})`}
           disabled={saving || !canTest || probeState.isRunning}
           onPress={() => probeState.start.mutate()} />
+        {showEnableTools && (
+          <SettingsButton
+            label={enablingPaseoTools ? 'Enabling…' : 'Enable Paseo tools'}
+            accessibilityLabel="Enable Paseo agent tools on this host"
+            disabled={saving || enablingPaseoTools}
+            onPress={() => onEnablePaseoTools?.()}
+          />
+        )}
       </View>
     </SettingsRow>
-    {open && <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>
+    {panel === 'effort' && showEffort && <View style={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 12, gap: 4, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+      <Text accessibilityRole="header" style={{ ...font(-1), fontWeight: '500', color: colors.foregroundMuted, paddingVertical: 4 }}>
+        Reasoning effort
+      </Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: !value.effort }}
+        accessibilityLabel={`${label} effort: ${defaultChoiceLabel}`}
+        disabled={saving}
+        onPress={() => choose({ provider: value.provider, model: value.model })}
+        style={{ ...option, flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: !value.effort ? colors.surface2 : 'transparent' }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text numberOfLines={1} style={{ ...font(), color: colors.foreground }}>{defaultChoiceLabel}</Text>
+          <Text numberOfLines={2} style={{ ...font(-2), color: colors.foregroundMuted }}>Use the model’s default reasoning effort.</Text>
+        </View>
+        {!value.effort && <Icon name="Check" size={14} color={colors.accent} />}
+      </Pressable>
+      {effortOptions.map(item => {
+        const selected = value.effort === item.id;
+        const itemLabel = formatEffortLabel(item.id, item.label);
+        return <Pressable
+          key={item.id}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          accessibilityLabel={`${label} effort: ${itemLabel}`}
+          disabled={saving}
+          onPress={() => choose({ provider: value.provider, model: value.model, effort: item.id })}
+          style={{ ...option, flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: selected ? colors.surface2 : 'transparent' }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={{ ...font(), color: colors.foreground }}>{itemLabel}</Text>
+            {!!item.description && <Text numberOfLines={2} style={{ ...font(-2), color: colors.foregroundMuted }}>{item.description}</Text>}
+          </View>
+          {selected && <Icon name="Check" size={14} color={colors.accent} />}
+        </Pressable>;
+      })}
+      {value.effort && !selectedEffortOption && (
+        <View style={{ ...option, flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: colors.surface2 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text numberOfLines={1} style={{ ...font(), color: colors.foreground }}>{formatEffortLabel(value.effort)}</Text>
+            <Text numberOfLines={2} style={{ ...font(-2), color: colors.foregroundMuted }}>
+              Saved override not listed by this model’s catalog. Select Default to clear.
+            </Text>
+          </View>
+          <Icon name="Check" size={14} color={colors.accent} />
+        </View>
+      )}
+    </View>}
+    {panel === 'model' && <View style={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}>
       <TextInput accessibilityRole="search" accessibilityLabel={'Search models for ' + label} value={query} onChangeText={setQuery}
         placeholder="Search models or provider (claude, codex, opencode, antigravity…)" placeholderTextColor={colors.foregroundMuted} autoCapitalize="none" autoCorrect={false}
         style={{ ...font(), color: colors.foreground, minHeight: 32, paddingHorizontal: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }} />
@@ -259,7 +377,10 @@ function ModelPicker({ hostId, label, hint, value, sources, probeVersion, probeM
                 const selected = provider === value.provider && sameSelectionModel(provider, model.id, value.model);
                 const displayLabel = hasGroups ? stripGroupPrefix(model.label, model.group) : model.label;
                 return <Pressable key={model.id} accessibilityRole="button" accessibilityState={{ selected }} accessibilityLabel={`${model.label} (${model.id})`}
-                  onPress={() => choose({ provider, model: model.id })}
+                  onPress={() => {
+                    const effort = reconcileEffortForModel(value.effort, model);
+                    choose({ provider, model: model.id, ...(effort ? { effort } : {}) });
+                  }}
                   style={{ ...option, flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: selected ? colors.surface2 : 'transparent' }}>
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text numberOfLines={1} style={{ ...font(), color: colors.foreground }}>{displayLabel}</Text>
@@ -301,8 +422,29 @@ export function ModelSettings({ wide, hostId }: { wide: boolean; hostId?: string
   const {
     state, readFailed, saving, save: persist, catalog, catalogFor, reloadCatalog, reloadFailed,
   } = useModelProviders({ hostId, pollMs: MODELS_POLL_MS });
+  const paseoTools = usePaseoTools({ hostId, enabled: Boolean(state) });
   const [error, setError] = useState<{ where: 'providers' | 'models'; text: string }>();
   const [showInactiveProviders, setShowInactiveProviders] = useState(false);
+
+  const enablePaseoTools = () => {
+    setError(undefined);
+    paseoTools.enable.mutate(undefined, {
+      onSuccess: (next) => {
+        if (next.status !== 'enabled') {
+          setError({
+            where: 'providers',
+            text: next.message || `Could not enable Paseo tools automatically. Enable “Paseo tools” in Paseo Host Settings or run \`${next.cliCommand}\`.`,
+          });
+        }
+      },
+      onError: (err) => {
+        setError({
+          where: 'providers',
+          text: err instanceof Error ? err.message : 'Could not enable Paseo tools automatically.',
+        });
+      },
+    });
+  };
 
   const save: Save = async change => {
     setError(undefined);
@@ -323,6 +465,8 @@ export function ModelSettings({ wide, hostId }: { wide: boolean; hostId?: string
   const loaded = (catalog.data?.providers ?? []).flatMap(item => item.status === 'ready' && state?.providers.find(provider => provider.provider === item.provider)?.enabled ? [item] : []);
 
   const paseoProvider = state?.providers.find(item => item.provider === 'paseo');
+  const paseoToolsData = paseoTools.data;
+  const paseoToolsScope = paseoToolsData?.status ?? '';
   // Keep every provider visible on first setup when none is enabled yet; once at least one is on, fold inactive rows.
   const foldInactive = enabledProviders.length > 0 && disabledProviders.length > 0;
   const readyEnabledCount = enabledProviders.filter(p => p.ready).length;
@@ -339,6 +483,22 @@ export function ModelSettings({ wide, hostId }: { wide: boolean; hostId?: string
       {(foldInactive ? enabledProviders : state.providers).map(provider => (
         <Provider key={provider.provider} provider={provider} catalog={catalogFor(provider.provider)} saving={saving} save={save} />
       ))}
+      {paseoToolsData?.status === 'disabled' && (
+        <SettingsAction
+          label="Paseo agent tools are off"
+          actionLabel={paseoTools.enable.isPending ? 'Enabling…' : 'Enable'}
+          disabled={paseoTools.enable.isPending}
+          hint={`Required for Paseo analysis models and Ask Steward. Enable here, turn on “Enable Paseo tools” in Paseo Host Settings, or run \`${paseoToolsData.cliCommand}\`.`}
+          onPress={enablePaseoTools}
+        />
+      )}
+      {paseoToolsData?.status === 'mcp_disabled' && (
+        <SettingsRow
+          label="Paseo MCP is disabled"
+          hint={paseoToolsData.message || 'Set daemon.mcp.enabled to true in ~/.paseo/config.json and restart Paseo to use Paseo analysis models and Ask Steward.'}
+          status={{ text: 'Required for Paseo tools', tone: 'warning' }}
+        />
+      )}
       {foldInactive && (
         <View style={{
           flexDirection: 'row',
@@ -381,24 +541,32 @@ export function ModelSettings({ wide, hostId }: { wide: boolean; hostId?: string
           const provider = state.providers.find(item => item.provider === row.provider);
           const problem = !provider?.enabled ? `${PROVIDERS[row.provider].name} is off.` : !provider.ready ? provider.missing : undefined;
           const usage = `${row.calls} calls in 7 days · ${row.failures} failed`;
-          return <ModelPicker key={row.role} hostId={hostId} label={row.label} value={{ provider: row.provider, model: row.model }}
-            sources={roleSources} probeVersion={provider ? providerProbeVersion(provider) : ''} canTest={Boolean(provider?.enabled && provider.ready)} saving={saving}
+          const version = provider
+            ? (row.provider === 'paseo' ? `${providerProbeVersion(provider)}:${paseoToolsScope}` : providerProbeVersion(provider))
+            : '';
+          return <ModelPicker key={row.role} hostId={hostId} label={row.label}
+            value={{ provider: row.provider, model: row.model, ...(row.effort ? { effort: row.effort } : {}) }}
+            sources={roleSources} probeVersion={version} canTest={Boolean(provider?.enabled && provider.ready)} saving={saving}
             hint={[problem, ROLE_ABOUT[row.role], usage].filter(Boolean).join(' · ')}
-            save={({ provider: next, model }) => save({ kind: 'model', role: row.role, provider: next, model })} />;
+            paseoTools={paseoToolsData} enablingPaseoTools={paseoTools.enable.isPending} onEnablePaseoTools={enablePaseoTools}
+            save={({ provider: next, model, effort }) => save({ kind: 'model', role: row.role, provider: next, model, ...(effort ? { effort } : {}) })} />;
         })}
         <ModelPicker
           hostId={hostId}
           label="Steward"
-          value={{ provider: 'paseo', model: formatPaseoModel(state.steward.provider, state.steward.model) }}
+          value={{ provider: 'paseo', model: formatPaseoModel(state.steward.provider, state.steward.model), ...(state.steward.effort ? { effort: state.steward.effort } : {}) }}
           sources={stewardSources}
-          probeVersion={paseoProvider ? providerProbeVersion(paseoProvider) : ''}
+          probeVersion={paseoProvider ? `${providerProbeVersion(paseoProvider)}:${paseoToolsScope}` : paseoToolsScope}
           probeMode="steward"
           canTest={Boolean(paseoProvider?.ready)}
           saving={saving}
           hint="Used for Ask Steward conversations. Runs on any ready provider configured in Paseo."
-          save={({ model }) => {
+          paseoTools={paseoToolsData}
+          enablingPaseoTools={paseoTools.enable.isPending}
+          onEnablePaseoTools={enablePaseoTools}
+          save={({ model, effort }) => {
             const parsed = parsePaseoModel(model);
-            return save({ kind: 'steward', provider: parsed.provider, model: parsed.model });
+            return save({ kind: 'steward', provider: parsed.provider, model: parsed.model, ...(effort ? { effort } : {}) });
           }}
         />
       </>}

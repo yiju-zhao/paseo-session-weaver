@@ -1,4 +1,4 @@
-import { isAnalysisWorker } from '../../../src/shared/model-settings.ts';
+import { isTaskManagerInternalAgent } from '../../../src/shared/model-settings.ts';
 // Only read operations are exposed: directory listing and its update stream, exact-id agent lookup, timeline pages and
 // live timeline notifications. Nothing here creates, messages, stops, archives or reloads an agent.
 //
@@ -167,14 +167,14 @@ export function agentReads(agents: Pick<PaseoClient['agents'], 'list' | 'ref' | 
         page: { limit, ...(cursor ? { cursor } : {}) },
       });
       return {
-        entries: page.entries.filter(e => !isAnalysisWorker(e.agent)).map((e) => ({ agent: toAgent(e.agent), project: e.project })),
+        entries: page.entries.filter(e => !isTaskManagerInternalAgent(e.agent)).map((e) => ({ agent: toAgent(e.agent), project: e.project })),
         nextCursor: page.pageInfo.nextCursor,
         hasMore: page.pageInfo.hasMore,
       };
     },
     async fetchAgent(agentId) {
       const result = await agents.ref(agentId).refresh();
-      return result?.agent && !isAnalysisWorker(result.agent) ? toAgent(result.agent) : null;
+      return result?.agent && !isTaskManagerInternalAgent(result.agent) ? toAgent(result.agent) : null;
     },
     async fetchTimeline(agentId, { direction, cursor, limit }) {
       const page = await agents.ref(agentId).timeline.refetch({ direction, cursor, limit, projection: 'projected' });
@@ -190,7 +190,7 @@ export function agentReads(agents: Pick<PaseoClient['agents'], 'list' | 'ref' | 
     },
     async subscribeDirectory(onUpdate, includeBackground) {
       const off = agents.subscribe((update) => {
-        if (update.kind === 'upsert' && !isAnalysisWorker(update.agent)) onUpdate({ kind: 'upsert', entry: { agent: toAgent(update.agent), project: update.project ?? null } });
+        if (update.kind === 'upsert' && !isTaskManagerInternalAgent(update.agent)) onUpdate({ kind: 'upsert', entry: { agent: toAgent(update.agent), project: update.project ?? null } });
         else if (update.kind === 'remove') onUpdate({ kind: 'remove', agentId: update.agentId });
       });
       try {

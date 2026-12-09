@@ -35,7 +35,7 @@ type ToolResult = { call: ToolCall; output: ToolOutput };
 /** One model answer: its text, the tools it asks for, and what the request cost. */
 type Step = { text: string; calls: ToolCall[]; refused: boolean; usage: Usage; costUsd: number | null };
 type ToolSpec = { name: string; description: string; parameters: Record<string, unknown> };
-type Turn = { system: string; model: string; tools: ToolSpec[] };
+type Turn = { system: string; model: string; effort?: string; tools: ToolSpec[] };
 
 /** Speaks one API shape: builds requests, reads answers, and extends the conversation with them. */
 type Vendor = {
@@ -145,7 +145,15 @@ const anthropic: Vendor = {
   url: (baseUrl) => baseUrl + '/messages',
   headers: (key) => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01' }),
   start: (prompt) => [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-  request: (conversation, { system, model, tools }) => ({ model, max_tokens: anthropicMaxOutputTokens(model), system, messages: conversation,
+  request: (conversation, { system, model, effort, tools }) => ({ model, max_tokens: anthropicMaxOutputTokens(model), system, messages: conversation,
+    ...(effort === 'off'
+      ? { thinking: { type: 'disabled' } }
+      : effort
+        ? {
+            output_config: { effort },
+            ...(effort === 'xhigh' || effort === 'max' ? { thinking: { type: 'adaptive' } } : {}),
+          }
+        : {}),
     ...(tools.length > 0 ? { tools: tools.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters })) } : {}) }),
   read: (body) => {
     const blocks = list(body.content);
@@ -253,7 +261,7 @@ export function apiRunner(access: (provider: DirectProvider) => DirectAccess, fe
     if ('problem' in target) return fail('auth', target.problem);
 
     const tools = new Map<string, ToolDef>((call.tools ?? []).map((tool) => [tool.name, tool]));
-    const turn: Turn = { model: selection.model, system: call.system,
+    const turn: Turn = { model: selection.model, ...(call.effort ? { effort: call.effort } : {}), system: call.system,
       tools: [...tools.values()].map((tool) => ({ name: tool.name, description: tool.description, parameters: portable(z.toJSONSchema(z.object(tool.input))) as Record<string, unknown> })) };
     if (call.outputSchema) {
       // A structured result comes back as the arguments of one last tool call, which every API checks is JSON.

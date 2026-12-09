@@ -12,8 +12,12 @@ import { TICK_MS } from '../../src/understand/scheduler.ts';
 import { ENDPOINTS } from '../../src/understand/api-runner.ts';
 import type { LlmRunner } from '../../src/understand/llm.ts';
 import { config } from '../../tests/helpers/center.ts';
-import { modelCatalog, modelSettings, workerCheck } from '../shared/models.ts';
-import { listCatalog, manageModels, probeModel, registerModelHandlers, testProvider } from '../server/models.ts';
+import { modelCatalog, modelSettings, paseoToolsCliForVersion, paseoToolsConfig, workerCheck } from '../shared/models.ts';
+import {
+  listCatalog, listPaseoClaudeModels, listPaseoModels, manageModels, probeModel, registerModelHandlers, testProvider,
+  type PaseoModelHost,
+} from '../server/models.ts';
+import { createPaseoToolsController, extractPaseoToolsState, type DaemonConfigClient, type DaemonConfigSnapshot } from '../server/paseo-tools.ts';
 
 const centers: RunningCenter[] = [];
 const dirs: string[] = [];
@@ -464,4 +468,379 @@ test('steward mode runs a tool-only probe without requiring submit_analysis and 
     expect(callCheck({ provider: 'paseo', model: 'claude/claude-opus-5-5', mode: 'steward' })).toMatchObject({ status: 'passed' });
     expect(callCheck({ provider: 'paseo', model: 'claude/claude-opus-5-5', mode: 'analysis' })).toMatchObject({ status: 'failed' });
   });
+});
+
+test('paseoToolsCliForVersion picks daemon.tools.enabled for Paseo >= 0.19 and daemon.mcp.injectIntoAgents for 0.17–0.18', () => {
+  expect(paseoToolsCliForVersion('0.17.3')).toEqual({
+    configKey: 'daemon.mcp.injectIntoAgents',
+    cliCommand: 'paseo daemon config set daemon.mcp.injectIntoAgents true',
+  });
+  expect(paseoToolsCliForVersion('0.18.2')).toEqual({
+    configKey: 'daemon.mcp.injectIntoAgents',
+    cliCommand: 'paseo daemon config set daemon.mcp.injectIntoAgents true',
+  });
+  expect(paseoToolsCliForVersion('0.19.0')).toEqual({
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+  expect(paseoToolsCliForVersion('0.20.3')).toEqual({
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+  expect(paseoToolsCliForVersion('1.0.0')).toEqual({
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+  expect(paseoToolsCliForVersion(null)).toEqual({
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+});
+
+test('createPaseoToolsController inspects and enables Paseo tools across 0.18 and 0.20 schemas and handles errors gracefully', async () => {
+  let daemonVersion = '0.20.3';
+  let snapshot: DaemonConfigSnapshot = { mcp: { enabled: true, injectIntoAgents: false }, tools: { enabled: false } };
+  const patches: Array<{ mcp?: { injectIntoAgents?: boolean } }> = [];
+  const close = vi.fn(async () => {});
+  const makeClient = (): DaemonConfigClient => ({
+    connect: async () => {},
+    close,
+    getLastServerInfoMessage: () => ({ version: daemonVersion }),
+    getDaemonConfig: async () => ({ config: snapshot }),
+    patchDaemonConfig: async (patch) => {
+      patches.push(patch);
+      const nextVal = patch.mcp?.injectIntoAgents ?? false;
+      snapshot = {
+        mcp: { ...snapshot.mcp, injectIntoAgents: nextVal },
+        ...(snapshot.tools ? { tools: { enabled: nextVal } } : {}),
+      };
+      return { config: snapshot };
+    },
+  });
+
+  const controller = createPaseoToolsController(async () => makeClient());
+  expect(await controller.read()).toEqual({
+    status: 'disabled',
+    daemonVersion: '0.20.3',
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+
+  expect(await controller.enable()).toEqual({
+    status: 'enabled',
+    daemonVersion: '0.20.3',
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+  expect(patches).toEqual([{ mcp: { injectIntoAgents: true } }]);
+
+  // Idempotent when already enabled.
+  expect(await controller.enable()).toMatchObject({ status: 'enabled' });
+  expect(patches).toHaveLength(1);
+
+  // Legacy 0.18 daemon without `tools` field.
+  daemonVersion = '0.18.2';
+  snapshot = { mcp: { enabled: true, injectIntoAgents: false } };
+  expect(extractPaseoToolsState(snapshot, daemonVersion)).toEqual({
+    status: 'disabled',
+    daemonVersion: '0.18.2',
+    configKey: 'daemon.mcp.injectIntoAgents',
+    cliCommand: 'paseo daemon config set daemon.mcp.injectIntoAgents true',
+  });
+
+  // Static daemon.mcp.enabled = false must not call patchDaemonConfig.
+  snapshot = { mcp: { enabled: false, injectIntoAgents: false }, tools: { enabled: false } };
+  expect(await controller.enable()).toMatchObject({ status: 'mcp_disabled' });
+  expect(patches).toHaveLength(1);
+
+  // Connection error degrades cleanly to unavailable.
+  const failing = createPaseoToolsController(async () => { throw new Error('Password required'); });
+  expect(await failing.read()).toMatchObject({
+    status: 'unavailable',
+    daemonVersion: null,
+    configKey: 'daemon.tools.enabled',
+    message: 'Password required',
+  });
+  expect(close).toHaveBeenCalled();
+});
+
+test('testProvider diagnoses disabled Paseo tools when a Paseo probe fails without a tool callback, and models.paseo-tools clears stale probes', async () => {
+  const paseoMulti = [
+    { id: 'opencode/glm-5', label: 'OpenCode · GLM-5', group: 'OpenCode' },
+    { id: 'claude/claude-opus-5-5', label: 'Claude · Opus 5.5', group: 'Claude' },
+  ];
+  const paseoRunner = vi.fn<LlmRunner>(async () => ({
+    ok: false,
+    kind: 'bad_output',
+    message: 'Worker ended without submitting its analysis.',
+    durationMs: 1,
+  }));
+  const center = await open({ claudeModels: async () => claude, paseoModels: async () => paseoMulti, paseoRunner });
+
+  const disabledV20 = await testProvider(center, 'paseo', 'opencode/glm-5', 'analysis', async () => ({
+    status: 'disabled',
+    daemonVersion: '0.20.3',
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  }));
+  expect(disabledV20).toMatchObject({
+    status: 'failed',
+    hint: 'paseo_tools_disabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  });
+  expect(disabledV20.message).toContain('daemon.tools.enabled true');
+
+  const disabledV18 = await testProvider(center, 'paseo', 'claude/claude-opus-5-5', 'steward', async () => ({
+    status: 'disabled',
+    daemonVersion: '0.18.2',
+    configKey: 'daemon.mcp.injectIntoAgents',
+    cliCommand: 'paseo daemon config set daemon.mcp.injectIntoAgents true',
+  }));
+  expect(disabledV18).toMatchObject({
+    status: 'failed',
+    hint: 'paseo_tools_disabled',
+    cliCommand: 'paseo daemon config set daemon.mcp.injectIntoAgents true',
+  });
+  expect(disabledV18.message).toContain('daemon.mcp.injectIntoAgents true');
+
+  const mcpDisabled = await testProvider(center, 'paseo', 'opencode/glm-5', 'analysis', async () => ({
+    status: 'mcp_disabled',
+    daemonVersion: '0.20.3',
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.mcp.enabled true',
+  }));
+  expect(mcpDisabled).toMatchObject({ status: 'failed', hint: 'paseo_mcp_disabled' });
+
+  const openCodeEnabled = await testProvider(center, 'paseo', 'opencode/glm-5', 'analysis', async () => ({
+    status: 'enabled',
+    daemonVersion: '0.20.3',
+    configKey: 'daemon.tools.enabled',
+    cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+  }));
+  expect(openCodeEnabled.hint).toBeUndefined();
+  expect(openCodeEnabled.message).toContain('OpenCode >= 2.0.10');
+
+  // Registering handlers exposes models.paseo-tools and resets cached Paseo probes upon enable.
+  let enabled = false;
+  let remoteMode = false;
+  const handlers = new Map<string, (input: unknown) => unknown>();
+  const fakeServer: Pick<PluginServerContext, 'handle'> = {
+    handle(contract: { name: string }, handler: (input: unknown, context: never) => unknown) {
+      handlers.set(contract.name, (input) => handler(input, undefined as never));
+    },
+  };
+  registerModelHandlers(fakeServer, {
+    currentCenter: () => center,
+    isRemoteMode: () => remoteMode,
+    isStopped: () => false,
+    paseoTools: {
+      read: async () => ({
+        status: enabled ? 'enabled' : 'disabled',
+        daemonVersion: '0.20.3',
+        configKey: 'daemon.tools.enabled',
+        cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+      }),
+      enable: async () => {
+        enabled = true;
+        return {
+          status: 'enabled',
+          daemonVersion: '0.20.3',
+          configKey: 'daemon.tools.enabled',
+          cliCommand: 'paseo daemon config set daemon.tools.enabled true',
+        };
+      },
+    },
+  });
+  const callCheck = (input: unknown) => workerCheck.output.parse(handlers.get(workerCheck.name)!(workerCheck.input.parse(input)));
+  const callTools = async (input: unknown) => paseoToolsConfig.output.parse(await handlers.get(paseoToolsConfig.name)!(paseoToolsConfig.input.parse(input)));
+
+  expect(await callTools({})).toMatchObject({ status: 'disabled' });
+  callCheck({ provider: 'paseo', model: 'opencode/glm-5', start: true });
+  await vi.waitFor(() => {
+    expect(callCheck({ provider: 'paseo', model: 'opencode/glm-5' })).toMatchObject({ status: 'failed', hint: 'paseo_tools_disabled' });
+  });
+  expect(await callTools({ action: 'enable' })).toMatchObject({ status: 'enabled' });
+  expect(callCheck({ provider: 'paseo', model: 'opencode/glm-5' })).toMatchObject({ status: 'ready' });
+
+  remoteMode = true;
+  expect(await callTools({ action: 'enable' })).toMatchObject({ status: 'unavailable' });
+});
+
+test('listPaseoClaudeModels and listPaseoModels surface provider-returned thinkingOptions and omit absent/empty ones', async () => {
+  const host: PaseoModelHost = {
+    connect: vi.fn(async () => {}),
+    providers: {
+      listModels: vi.fn(async (provider: string) => {
+        if (provider === 'claude') {
+          return {
+            models: [
+              {
+                id: 'claude-opus-5-5',
+                label: 'Opus 5.5',
+                thinkingOptions: [
+                  { id: 'low', label: 'Low' },
+                  { id: 'medium', label: 'Medium', isDefault: true },
+                  { id: 'high', label: 'High' },
+                ],
+                defaultThinkingOptionId: 'medium',
+              },
+              { id: 'claude-haiku-4-5', label: 'Haiku 4.5' },
+            ],
+          };
+        }
+        return { models: [] };
+      }),
+      waitForReady: vi.fn(async () => ({
+        entries: [
+          {
+            provider: 'claude',
+            label: 'Claude',
+            enabled: true,
+            status: 'ready',
+            models: [
+              {
+                id: 'claude-opus-5-5',
+                label: 'Opus 5.5',
+                thinkingOptions: [
+                  { id: 'low', label: 'Low' },
+                  { id: 'medium', label: 'Medium', isDefault: true },
+                  { id: 'max', label: 'Max' },
+                ],
+                defaultThinkingOptionId: 'medium',
+              },
+            ],
+          },
+          {
+            provider: 'opencode',
+            label: 'OpenCode',
+            enabled: true,
+            status: 'ready',
+            models: [
+              {
+                id: 'zhipuai-coding-plan/glm-5.4',
+                label: 'GLM-5.4',
+                thinkingOptions: [
+                  { id: 'default', label: 'Default', isDefault: true },
+                  { id: 'low', label: 'low' },
+                  { id: 'high', label: 'high' },
+                ],
+                defaultThinkingOptionId: 'default',
+              },
+              {
+                id: 'opencode/big-pickle',
+                label: 'Big Pickle',
+                thinkingOptions: null,
+                defaultThinkingOptionId: null,
+              },
+            ],
+          },
+        ],
+      })),
+    } as unknown as PaseoModelHost['providers'],
+  };
+
+  const claudeList = await listPaseoClaudeModels(host);
+  expect(claudeList).toEqual([
+    {
+      id: 'claude-opus-5-5',
+      label: 'Opus 5.5',
+      effortOptions: [
+        { id: 'low', label: 'Low' },
+        { id: 'medium', label: 'Medium', isDefault: true },
+        { id: 'high', label: 'High' },
+      ],
+      defaultEffort: 'medium',
+    },
+    { id: 'claude-haiku-4-5', label: 'Haiku 4.5' },
+  ]);
+
+  const paseoList = await listPaseoModels(host);
+  expect(paseoList).toEqual([
+    {
+      id: 'claude/claude-opus-5-5',
+      label: 'Claude · Opus 5.5',
+      group: 'Claude',
+      effortOptions: [
+        { id: 'low', label: 'Low' },
+        { id: 'medium', label: 'Medium', isDefault: true },
+        { id: 'max', label: 'Max' },
+      ],
+      defaultEffort: 'medium',
+    },
+    {
+      id: 'opencode/zhipuai-coding-plan/glm-5.4',
+      label: 'OpenCode · GLM-5.4',
+      group: 'OpenCode',
+      effortOptions: [
+        { id: 'low', label: 'low' },
+        { id: 'high', label: 'high' },
+      ],
+    },
+    {
+      id: 'opencode/opencode/big-pickle',
+      label: 'OpenCode · Big Pickle',
+      group: 'OpenCode',
+    },
+  ]);
+});
+
+test('manageModels persists role/steward effort, forwards it to scheduled runs, and workerCheck isolates probes by effort', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const seenCalls: Array<{ model: string; effort?: string }> = [];
+  const paseoProbeRunner = vi.fn<LlmRunner>(async (req) => {
+    seenCalls.push({ model: req.model, effort: req.effort });
+    if (req.effort === 'bad_tier') {
+      return { ok: false, kind: 'other', message: 'Unsupported effort tier', durationMs: 1 };
+    }
+    if (!req.tools?.[0]) return { ok: false, kind: 'other', message: 'fixture', durationMs: 1 };
+    const { text } = await req.tools[0].handler({});
+    return {
+      ok: true,
+      text: JSON.stringify({ token: text }),
+      structured: { token: text },
+      usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0 },
+      costUsd: null,
+      durationMs: 1,
+    };
+  });
+  const paseoMulti = [{ id: 'codex/gpt-6.2-sol', label: 'Codex · GPT-6.2-Sol', group: 'Codex' }];
+  const center = await open({ claudeModels: async () => claude, paseoModels: async () => paseoMulti, paseoRunner: paseoProbeRunner });
+
+  manageModels(center, { change: { kind: 'provider', provider: 'paseo', enabled: true } });
+  const saved = modelSettings.output.parse(
+    manageModels(center, { change: { kind: 'model', role: 'curate', provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'high' } }),
+  );
+  expect(saved.roles.find((r) => r.role === 'curate')).toMatchObject({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'high' });
+
+  const stewardSaved = modelSettings.output.parse(
+    manageModels(center, { change: { kind: 'steward', provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' } }),
+  );
+  expect(stewardSaved.steward).toEqual({ provider: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' });
+
+  await dueForCuration(center);
+  expect(seenCalls).toContainEqual({ model: 'codex/gpt-6.2-sol', effort: 'high' });
+
+  // Probe isolation per (model, effort) and forwarding effort to center.run.
+  const handlers = new Map<string, (input: unknown) => unknown>();
+  const fakeServer: Pick<PluginServerContext, 'handle'> = {
+    handle(contract: { name: string }, handler: (input: unknown, context: never) => unknown) {
+      handlers.set(contract.name, (input) => handler(input, undefined as never));
+    },
+  };
+  registerModelHandlers(fakeServer, {
+    currentCenter: () => center,
+    isRemoteMode: () => false,
+    isStopped: () => false,
+  });
+  const callCheck = (input: unknown) => workerCheck.output.parse(handlers.get(workerCheck.name)!(workerCheck.input.parse(input)));
+
+  expect(callCheck({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'low', start: true })).toMatchObject({ status: 'running' });
+  expect(callCheck({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'bad_tier', start: true })).toMatchObject({ status: 'running' });
+  await vi.waitFor(() => {
+    expect(callCheck({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'low' })).toMatchObject({ status: 'passed' });
+    expect(callCheck({ provider: 'paseo', model: 'codex/gpt-6.2-sol', effort: 'bad_tier' })).toMatchObject({ status: 'failed' });
+    expect(callCheck({ provider: 'paseo', model: 'codex/gpt-6.2-sol' })).toMatchObject({ status: 'ready' });
+  });
+  expect(seenCalls).toContainEqual({ model: 'codex/gpt-6.2-sol', effort: 'low' });
+  expect(seenCalls).toContainEqual({ model: 'codex/gpt-6.2-sol', effort: 'bad_tier' });
 });

@@ -20,10 +20,11 @@ import { agentReads } from './collector/sdk.ts';
 import { pluginPaths } from './config.ts';
 import { listPaseoClaudeModels, listPaseoModels, registerModelHandlers } from './models.ts';
 import { OnboardingStore } from './onboarding.ts';
+import { createLocalPaseoToolsController } from './paseo-tools.ts';
 import { readLatestRelease } from './releases.ts';
 import { createPluginRpcBridge } from './remote-center.ts';
 import { findPluginInstallDir, setPluginInstallDir } from './runtime-paths.ts';
-import { createSteward, openSteward } from './steward.ts';
+import { createSteward, createStewardPermissionGuard, openSteward } from './steward.ts';
 import { upstreamReader } from './upstream.ts';
 
 declare const CHECKOUT_WEB_DIR: string | undefined;
@@ -180,15 +181,33 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
     schedulerActivity: () => runtime.schedulerActivity(),
   });
 
+  const paseoTools = createLocalPaseoToolsController(cfg.daemonUrl);
   registerModelHandlers(server, {
     currentCenter: () => runtime.currentCenter(),
     isRemoteMode: () => runtime.isRemoteMode,
     isStopped: () => runtime.isStopped,
+    paseoTools,
   });
 
+  const stewardGuard = createStewardPermissionGuard(cfg.stateRoot);
   const removeStewardHook = server.addHook('agent.open.before', async ({ request }) =>
-    analysis.open(request) ?? openSteward(request, () => runtime.stewardReadContext()),
+    analysis.open(request) ?? openSteward(request, () => runtime.stewardReadContext(), (agentId) => stewardGuard.track(agentId)),
   );
+  const removeStewardPermissionHook = server.addHook('agent.permission.before', async ({ agent, request }, { paseo }) => {
+    try {
+      await stewardGuard.handlePermission({ agent, request }, (agentId, options) =>
+        paseo.agents.ref(agentId).respondToPermission(options),
+      );
+    } catch (error) {
+      console.warn('Could not respond to Steward permission request', agent.id, request.id, String(error));
+    }
+  });
+  const removeStewardArchiveHook = server.addHook('agent.archive.after', async ({ agent }) => {
+    stewardGuard.forget(agent.id);
+  });
+  const removeStewardCloseHook = server.addHook('agent.close.after', async ({ agent }) => {
+    stewardGuard.forget(agent.id);
+  });
   server.handle(askSteward, async (input) => {
     const center = await runtime.requireRunningCenter('Ask Steward runs on the primary center host. Open it on your primary center host.');
     await local.connect();
@@ -198,6 +217,10 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
       cfg.daemonServerId,
       center.settings.stewardModel(),
       input,
+      {
+        listModes: (provider) => local.providers.listModes(provider),
+        trackAgent: (agentId) => stewardGuard.track(agentId),
+      },
     );
   });
 
@@ -227,6 +250,9 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
     stopped = true;
     analysis.stop();
     removeStewardHook();
+    removeStewardPermissionHook();
+    removeStewardArchiveHook();
+    removeStewardCloseHook();
     await unsubscribe();
     try {
       await collectors.stop();

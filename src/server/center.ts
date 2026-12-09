@@ -4,8 +4,7 @@ import type { Server } from 'node:http';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { defaultDeps } from '../domain/types.ts';
-import type { CatalogModel } from '../shared/model-settings.ts';
-import { parseModelRef } from '../shared/model-settings.ts';
+import { modelRef, parseModelRef, type CatalogModel } from '../shared/model-settings.ts';
 import { exclusiveLock } from '../shared/exclusive-lock.ts';
 import { agentSdkRunner } from '../understand/agent-sdk.ts';
 import { apiRunner, directAccess } from '../understand/api-runner.ts';
@@ -125,7 +124,12 @@ export async function startCenter({ config, configDir, webDir, log, runner, pase
     if (understanding.enabled) {
       const claudeCode = settings.providers().anthropic.account !== 'api_key' && Object.values(settings.references()).some((ref) => ref.startsWith('anthropic/'));
       if (understanding.oauthTokenFile && claudeCode) readTokenFile(understanding.oauthTokenFile);
-      const llm: LlmRunner = plugin ? inEnglish(run) : run;
+      const withRoleEffort: LlmRunner = (call) => {
+        if (call.effort !== undefined) return run(call);
+        const sel = settings.selections()[call.role];
+        return run(sel.effort && modelRef(sel) === call.model ? { ...call, effort: sel.effort } : call);
+      };
+      const llm: LlmRunner = plugin ? inEnglish(withRoleEffort) : withRoleEffort;
       const key = config.understanding?.jevKeyFile;
       const decider = key ? jevDecider({ key: readTokenFile(key), baseUrl: process.env.TYPESAFE_BASE_URL,
         model: process.env.TYPESAFE_DEFAULT_MODEL }) : undefined;

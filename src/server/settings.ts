@@ -37,7 +37,13 @@ export const ModelId = z
   .max(200, 'a model id must be at most 200 characters')
   .regex(/^[\p{L}\p{N}._:[\]@+-]+(?:\/[\p{L}\p{N}._:[\]@+-]+)*$/u, 'a model id: letters, digits and / . _ : - [ ]');
 export const PaseoProviderId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, 'a Paseo provider id');
-const Selection = z.object({ provider: z.enum(MODEL_PROVIDERS), model: ModelId });
+export const EffortId = z
+  .string()
+  .trim()
+  .min(1, 'an effort level id')
+  .max(64, 'an effort level id must be at most 64 characters')
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, 'an effort level id');
+const Selection = z.object({ provider: z.enum(MODEL_PROVIDERS), model: ModelId, effort: EffortId.optional() });
 const ProviderPatch = z.object({
   enabled: z.boolean().optional(),
   // `null` takes the choice away, back to the default.
@@ -87,7 +93,12 @@ const DEFAULT_PROVIDERS: Providers = {
   gemini: { enabled: false }, openrouter: { enabled: false }, custom: { enabled: false },
 };
 
-const StewardSelection = z.object({ provider: PaseoProviderId, model: ModelId });
+const StewardSelection = z.object({ provider: PaseoProviderId, model: ModelId, effort: EffortId.optional() });
+
+function cleanSelection<T extends { provider: string; model: string; effort?: string }>(value: T): T {
+  const effort = typeof value.effort === 'string' && value.effort.trim() ? value.effort.trim() : undefined;
+  return (effort ? { provider: value.provider, model: value.model, effort } : { provider: value.provider, model: value.model }) as T;
+}
 
 export class SettingsError extends Error {}
 
@@ -149,7 +160,11 @@ export class Settings {
     const stored = this.read<Partial<Record<LlmRole, ModelSelection | string>>>('models') ?? {};
     const pick = (role: LlmRole, fallback: string): ModelSelection => {
       const value = stored[role];
-      return typeof value === 'string' ? { provider: this.legacyProvider(), model: value } : value ?? { provider: this.legacyProvider(), model: fallback };
+      return typeof value === 'string'
+        ? { provider: this.legacyProvider(), model: value }
+        : value
+          ? cleanSelection(value)
+          : { provider: this.legacyProvider(), model: fallback };
     };
     const curate = pick('curate', u.curateModel);
     // `restage` follows `curate` until it is set on its own.
@@ -163,7 +178,7 @@ export class Settings {
     const current = this.selections();
     // Carrying the other roles over in the new form finishes their move off the bare model ids.
     const restage = stored.restage === undefined ? {} : { restage: current.restage };
-    this.write('models', { digest: current.digest, curate: current.curate, ...restage, [role]: parsed.data });
+    this.write('models', { digest: current.digest, curate: current.curate, ...restage, [role]: cleanSelection(parsed.data) });
     return this.selections();
   }
 
@@ -194,11 +209,13 @@ export class Settings {
   }
 
   stewardModel(): StewardModel {
-    return StewardSelection.parse(this.read<unknown>('steward_model') ?? { provider: 'claude', model: 'claude-opus-5-5' });
+    return cleanSelection(StewardSelection.parse(this.read<unknown>('steward_model') ?? { provider: 'claude', model: 'claude-opus-5-5' }));
   }
 
   setStewardModel(selection: StewardModel): void {
-    this.write('steward_model', StewardSelection.parse(selection));
+    const parsed = StewardSelection.safeParse(selection);
+    if (!parsed.success) throw new SettingsError(`steward: ${parsed.error.issues[0]!.message}`);
+    this.write('steward_model', cleanSelection(parsed.data));
   }
 
   private secretPath(slot: SecretSlot): string | null {

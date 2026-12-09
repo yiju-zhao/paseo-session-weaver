@@ -9,6 +9,13 @@ import { z } from 'zod';
 import { DEFAULT_LLM_TIMEOUT_MS } from '../../src/understand/agent-sdk.ts';
 import type { LlmCall, LlmErrorKind, LlmRunner } from '../../src/understand/llm.ts';
 import { ANALYSIS_ROLE_LABEL, formatPaseoModel, parsePaseoModel } from '../../src/shared/model-settings.ts';
+import {
+  isAllowedAnalysisTool,
+  pickAllowActionId,
+  pickDenyActionId,
+  pickSafeModeId,
+  type ProviderModeLike,
+} from './permission-policy.ts';
 
 type Job = { call: LlmCall; provider: string; submitName: string; workspaceId: string | null; created: boolean; submitted: boolean; value?: unknown };
 const submit = 'submit_analysis';
@@ -90,48 +97,6 @@ function failureKind(message: string): LlmErrorKind {
 
 type AnalysisClient = Pick<PaseoClient, 'connect' | 'agents'> & Partial<Pick<PaseoClient, 'providers' | 'workspaces'>>;
 
-function isAllowedAnalysisTool(
-  req: { kind?: string; name?: string; description?: string; detail?: unknown; metadata?: Record<string, unknown> },
-  toolNames: ReadonlySet<string>,
-): boolean {
-  if (req.kind !== 'tool') return false;
-  const detail = req.detail && typeof req.detail === 'object' ? (req.detail as Record<string, unknown>) : undefined;
-  const meta = req.metadata && typeof req.metadata === 'object' ? req.metadata : undefined;
-  const declaredServer = (detail?.type === 'mcp' ? detail.server : undefined) ?? meta?.serverName ?? meta?.server ?? meta?.mcpServer;
-  if (typeof declaredServer === 'string' && declaredServer !== 'paseo') return false;
-
-  const candidates = new Set<string>();
-  const add = (value: unknown) => {
-    if (typeof value !== 'string') return;
-    const trimmed = value.trim();
-    if (!trimmed) return;
-    for (const prefix of ['paseo.', 'paseo/', 'paseo_', 'mcp__paseo__', 'mcp_paseo_']) {
-      if (trimmed.startsWith(prefix)) {
-        candidates.add(trimmed.slice(prefix.length));
-        return;
-      }
-    }
-    if (!trimmed.includes('.') && !trimmed.includes('/') && !trimmed.startsWith('mcp_')) {
-      candidates.add(trimmed);
-    }
-  };
-  if (req.name === 'CodexMcpElicitation') {
-    if (declaredServer !== 'paseo' || typeof req.description !== 'string') return false;
-    const match = req.description.match(/^Allow the paseo MCP server to run tool "([a-z][a-z0-9_]*)"\??$/);
-    if (match) candidates.add(match[1]!);
-  } else {
-    add(req.name);
-  }
-  if (declaredServer === 'paseo') {
-    add(detail?.tool);
-    add(meta?.tool ?? meta?.toolName);
-  }
-  for (const name of candidates) {
-    if (toolNames.has(name)) return true;
-  }
-  return false;
-}
-
 async function buildWorkerConfig(
   client: AnalysisClient,
   target: { provider: string; model: string },
@@ -141,6 +106,7 @@ async function buildWorkerConfig(
   submitName: string,
 ): Promise<PaseoAgentConfig> {
   const providerSpec = formatPaseoModel(target.provider, target.model);
+  const thinking = call.effort ? { thinkingOptionId: call.effort } : {};
   if (target.provider === 'claude') {
     const names = toolNames.map(n => 'mcp__paseo__' + n);
     const profile = 'task-manager-analysis';
@@ -150,6 +116,7 @@ async function buildWorkerConfig(
     return {
       provider: providerSpec,
       modeId: 'default',
+      ...thinking,
       systemPrompt,
       options: {
         allowedTools: names,
@@ -172,6 +139,7 @@ async function buildWorkerConfig(
     return {
       provider: providerSpec,
       modeId: 'auto',
+      ...thinking,
       systemPrompt,
       options: {
         approval_policy: 'on-request',
@@ -185,8 +153,10 @@ async function buildWorkerConfig(
     return {
       provider: providerSpec,
       modeId: 'build',
+      ...thinking,
       systemPrompt,
       options: {
+        auto_accept: false,
         permission: {
           read: 'deny',
           edit: 'deny',
@@ -201,15 +171,23 @@ async function buildWorkerConfig(
           external_directory: 'deny',
           question: 'deny',
           todowrite: 'deny',
+          repo_clone: 'deny',
+          repo_overview: 'deny',
+          lsp: 'deny',
+          doom_loop: 'deny',
+          skill: 'deny',
         },
       },
     };
   }
 
   if (target.provider === 'antigravity') {
+    // Run in Antigravity's supervised safe mode; `runTurn` auto-approves only the attached Paseo analysis tools
+    // and auto-denies every other permission request.
     return {
       provider: providerSpec,
-      modeId: 'full-access',
+      modeId: 'default',
+      ...thinking,
       systemPrompt,
     };
   }
@@ -217,12 +195,13 @@ async function buildWorkerConfig(
   let modeId: string | undefined;
   try {
     const listed = await client.providers?.listModes(target.provider);
-    modeId = listed?.modes?.find((mode) => (mode as { isUnattended?: boolean }).isUnattended === true)?.id;
+    modeId = pickSafeModeId(listed?.modes as ReadonlyArray<ProviderModeLike> | undefined);
   } catch { /* fall back to provider default mode */ }
 
   return {
     provider: providerSpec,
     ...(modeId ? { modeId } : {}),
+    ...thinking,
     systemPrompt,
   };
 }
@@ -314,8 +293,8 @@ export function analysisAgents(client: AnalysisClient, stateRoot: string) {
           for (const req of pending) {
             handledPermissions += 1;
             const allowed = isAllowedAnalysisTool(req, allowedToolSet);
-            const allowAction = req.actions?.find(a => a.behavior === 'allow')?.id;
-            const denyAction = req.actions?.find(a => a.behavior === 'deny')?.id;
+            const allowAction = pickAllowActionId(req.actions);
+            const denyAction = pickDenyActionId(req.actions);
             await handle.respondToPermission({
               requestId: req.id,
               response: allowed

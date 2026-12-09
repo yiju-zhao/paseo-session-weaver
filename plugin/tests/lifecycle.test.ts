@@ -162,3 +162,60 @@ test.each([
     await cleanup();
   }
 });
+
+test('Registers and cleans up Steward permission hooks and enforces Steward tool policy end-to-end.', async () => {
+  prepare();
+  const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<unknown>>();
+  const removers: ReturnType<typeof vi.fn>[] = [];
+  const bound = nextCenterPort();
+  const cleanup = contribute({
+    registerSettings: definition => ({
+      read: async () => ({ status: 'ready', revision: '', values: definition.schema.parse({}) }),
+      subscribe: () => () => {},
+    }),
+    handle: () => {},
+    addHook: ((name: string, handler: (payload: unknown, context: unknown) => Promise<unknown>) => {
+      hooks.set(name, handler);
+      const stop = vi.fn();
+      removers.push(stop);
+      return stop;
+    }) as never,
+  });
+  try {
+    await bound;
+    expect([...hooks.keys()]).toEqual(expect.arrayContaining([
+      'agent.open.before',
+      'agent.permission.before',
+      'agent.archive.after',
+      'agent.close.after',
+    ]));
+
+    const stewardCwd = join(dirs[0], 'state', 'paseo-task-manager', FAKE_SERVER_ID, 'steward');
+    const respondToPermission = vi.fn(async () => {});
+    const paseo = { agents: { ref: vi.fn(() => ({ respondToPermission })) } };
+    const onPermission = hooks.get('agent.permission.before')!;
+
+    await onPermission({
+      agent: { id: 'steward-live', cwd: stewardCwd, metadata: { 'task-manager.role': 'steward' } },
+      request: { id: 'req-allow', kind: 'tool', name: 'call_mcp_tool', mcp: { server: 'paseo', tool: 'pm_briefing' } },
+    }, { paseo });
+    expect(paseo.agents.ref).toHaveBeenCalledWith('steward-live');
+    expect(respondToPermission).toHaveBeenCalledWith({
+      requestId: 'req-allow',
+      response: { behavior: 'allow' },
+    });
+
+    respondToPermission.mockClear();
+    await onPermission({
+      agent: { id: 'steward-live', cwd: stewardCwd, metadata: { 'task-manager.role': 'steward' } },
+      request: { id: 'req-deny', kind: 'tool', name: 'Bash' },
+    }, { paseo });
+    expect(respondToPermission).toHaveBeenCalledWith({
+      requestId: 'req-deny',
+      response: expect.objectContaining({ behavior: 'deny' }),
+    });
+  } finally {
+    await cleanup();
+  }
+  for (const stop of removers) expect(stop).toHaveBeenCalledOnce();
+});

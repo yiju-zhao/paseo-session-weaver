@@ -70,8 +70,9 @@ Run **Session Weaver** cleanly across multiple machines without duplicate databa
 ## Installation
 
 ### Requirements
-- [Paseo](https://paseo.sh) **0.17 or later**
+- [Paseo](https://paseo.sh) **0.17.0 or later** (if using OpenCode via Paseo, **OpenCode 2.0.10 or later** is also required)
 - **Node.js 26 or later** (uses built-in `node:sqlite`)
+- **Paseo agent tools enabled** on your Host Mode daemon when using **Paseo** analysis models or **Ask Steward** (turned on automatically by default during the Host Mode Setup Guide — see [Enabling Paseo Agent Tools](#enabling-paseo-agent-tools) below)
 
 ### Option 1 — Paseo Plugin Registry (Recommended)
 
@@ -113,8 +114,29 @@ paseo plugin reload task-manager
 ### Guided Setup (Recommended)
 1. Open **Session Weaver** in the Paseo sidebar on a fresh install—the **2-minute Setup Guide** opens automatically (or trigger it anytime from **Settings → General → Setup** or ⌘K → **Session Weaver: Set up again**).
 2. Choose **Host Mode (Primary)** on your main always-on machine, or **Client Mode (Companion)** on secondary machines.
-3. Follow the live steps to select collection hosts (or paste a `sw-pair://` pairing code), enable and **Test** a model provider (such as **Paseo** for zero-key access to Claude / Codex / OpenCode / Antigravity), and review the 5 quick entry points.
+3. Follow the live steps to select collection hosts (or paste a `sw-pair://` pairing code), enable a model provider (such as **Paseo** for zero-key access to Claude / Codex / OpenCode / Antigravity), and keep **Enable Paseo tools for agents** checked (on by default—Session Weaver enables Paseo tools on your host automatically when you continue or finish setup).
 4. Click **Map** above any agent composer or browse your **Focus** / **Later** boards on **Home**.
+
+### Enabling Paseo Agent Tools
+
+Session Weaver's **Paseo** analysis workers and **Ask Steward** attach plugin tools (`submit_analysis`, `read_probe`, `pm_*`) to agent sessions. If Paseo's host-level agent tools switch is off, Paseo silently drops plugin tools and **Settings → Models → Test** will fail without a tool callback (the test output inspects your local daemon config and offers a one-click **Enable Paseo tools** action when off).
+
+Walking through the Host Mode **Setup Guide** enables this automatically by default. If you skipped setup or prefer configuring it manually, there are **two ways**:
+
+#### Method 1 — Paseo App UI (Recommended)
+Open Paseo **Host Settings** on your Host Mode machine and turn on **Enable Paseo tools** (or click **Enable** in Session Weaver **Settings → Models** when prompted).
+
+#### Method 2 — Paseo CLI (Version Differences)
+The Paseo CLI configuration key changed in Paseo **0.19.0**:
+
+| Paseo version | Canonical CLI command | Notes |
+| --- | --- | --- |
+| **Paseo `>= 0.19.0`** (`0.19.x` / `0.20.x`) | `paseo daemon config set daemon.tools.enabled true` | Canonical key. Legacy `daemon.mcp.injectIntoAgents` is still accepted as a compatibility alias and stays mirrored. |
+| **Paseo `0.17.0 – 0.18.2`** | `paseo daemon config set daemon.mcp.injectIntoAgents true` | `daemon.tools.enabled` does not exist yet in these versions and fails with `Unknown configuration path: daemon.tools.enabled`. |
+
+- Both commands reload the running daemon live without restarting Paseo.
+- If `daemon.mcp.enabled` was explicitly set to `false` in `~/.paseo/config.json`, set it back to `true` and restart the Paseo daemon.
+- If using **OpenCode** as a Paseo provider, **OpenCode `>= 2.0.10`** is also required for Paseo's OpenCode v2 tool bridge.
 
 ### Adding a Secondary Machine (Client Mode)
 1. On your **Host Mode** machine, open **Settings → System**, enable **Accept client hosts**, and click **Copy pairing code** (`sw-pair://`).
@@ -129,7 +151,7 @@ paseo plugin reload task-manager
 - **Local-first storage**: In Host Mode, session metadata, conversations, and bounded tool details are stored in a local SQLite database (`~/.local/state/paseo-task-manager/<serverId>/`) with configuration and `0600` secret files under `~/.config/paseo-task-manager/<serverId>/`.
 - **Authenticated HTTP routes**: The local center binds to `127.0.0.1` by default until you opt into **Accept client hosts** in **Settings → System**, and all HTTP read/write routes require administrator authentication (`userToken` bearer or session cookie).
 - **Passive collection**: Collection never prompts running agents or incurs model charges on its own. Model calls only happen through the providers you explicitly enable in **Settings → Models** (which send conversation excerpts to those providers).
-- **Scoped background workers & Steward**: Ephemeral Paseo analysis workers run in isolated read-only/restricted modes and are archived along with their temporary workspaces immediately on finish. **Ask Steward** uses read-only project board tools; on **Claude**, shell and file-editing tools are disabled and queueing agent messages or creating default-mode agents requires explicit user confirmation on each call, while other Steward providers use their own Paseo permission modes (read-only sandbox on Codex, `plan` mode with denied edit/bash/webfetch/task on OpenCode, default Paseo permissions on Antigravity and other providers).
+- **Scoped background workers & Steward**: Ephemeral Paseo analysis workers run in isolated read-only/supervised safe modes (never `full-access` or unattended modes; permission requests are auto-approved only for attached Paseo analysis tools and denied for everything else) and are archived along with their temporary workspaces immediately on finish. **Ask Steward** uses read-only project board tools; on **Claude**, shell and file-editing tools are disabled and queueing agent messages or creating default-mode agents requires explicit user confirmation on each call, while other Steward providers combine supervised Paseo modes (Codex read-only sandbox with `approval_policy: 'on-request'`, OpenCode `plan` mode denying mutating/network/shell tools, Antigravity `default` mode) with Session Weaver's `agent.permission.before` guard (auto-approving read-only board/directory tools, denying restricted tools or unsafe overrides, and leaving valid coordination calls for user confirmation).
 
 For full plugin operational details, see [plugin/README.md](plugin/README.md) ([中文](plugin/README-zh.md)) and [plugin/OVERVIEW.md](plugin/OVERVIEW.md) ([中文](plugin/OVERVIEW.zh-CN.md)).
 

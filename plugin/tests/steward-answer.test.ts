@@ -42,12 +42,93 @@ test.each([
   'Flow: [Import](event:12) → [Public site](https://example.org)',
   '[A](p_a) → [B](p_b)',
   'Chart: [Open](p_a) = -1 | [Done](p_b) = 3',
-  'Chart: [Open](p_a) = 1 | [Done](p_b) = 3.5',
   'Chart: [Open](p_a) = 1 | [Done](p_b) = 300000000000000000000',
   'Chart: [Open](p_a) = 1 | Done = 3',
   'Chart: [Open](p_a) = 1% | [Done](p_b) = 3ms',
 ])('Other prose retains its inline text and cannot imply a graph: %s', source => {
   expect(parseStewardAnswer(source).blocks[0].kind).toBe('paragraph');
+});
+
+test('Flow accepts ASCII arrows and bold-wrapped steps; Chart accepts decimals and approximate ~ prefixes', () => {
+  const { blocks } = parseStewardAnswer([
+    'Flow: **[Smoke test](s:f85186fa#14)** -> **[Follow-up](s:e9118dfd#8)** --> [Digest](digest:239)',
+    'Chart: **[Nov 19 MTP](s:f85186fa#14)** = ~118 | [Nov 20 untrained](s:e9118dfd#8) = 39.5',
+  ].join('\n'));
+  expect(blocks[0]).toEqual({
+    kind: 'flow',
+    steps: [
+      expect.objectContaining({ text: 'Smoke test', address: 's:f85186fa#14' }),
+      expect.objectContaining({ text: 'Follow-up', address: 's:e9118dfd#8' }),
+      expect.objectContaining({ text: 'Digest', address: 'digest:239' }),
+    ],
+  });
+  expect(blocks[1]).toEqual({
+    kind: 'chart',
+    bars: [
+      { count: 118, display: '~118', source: expect.objectContaining({ text: 'Nov 19 MTP', address: 's:f85186fa#14' }) },
+      { count: 39.5, source: expect.objectContaining({ text: 'Nov 20 untrained', address: 's:e9118dfd#8' }) },
+    ],
+  });
+});
+
+test('Inline parser unwraps bold-inside-link citations and supports *italic* emphasis', () => {
+  const { blocks, references } = parseStewardAnswer('See [**Nov 19 run**](s:f85186fa#14) for *tentative* numbers.');
+  expect(references).toEqual(['s:f85186fa#14']);
+  const para = blocks[0];
+  if (para.kind !== 'paragraph') throw new Error('Expected paragraph');
+  expect(para.text).toContainEqual(expect.objectContaining({
+    text: 'Nov 19 run',
+    style: 'strong',
+    citation: expect.objectContaining({ address: 's:f85186fa#14' }),
+  }));
+  expect(para.text).toContainEqual({ text: 'tentative', style: 'italic' });
+});
+
+test('User-reported speculative decoding answer parses all citations, interactive tabs, trimmed divider, and queues technical labels for lookup', () => {
+  const reply = [
+    '### 1. Is there any session with a successful speculative decoding run?',
+    '',
+    '**Yes — one session has a successful rollout-only smoke run:**',
+    '- **[Session f85186fa](s:f85186fa#14)** (2026-11-19, on **a3-2**): A scaled-down rollout-only smoke test of `run_qwen36_35b_a3b_swe_npu.sh` succeeded.',
+    '',
+    '**Other speculative decoding runs did not succeed:**',
+    '- **[Session e9118dfd](s:e9118dfd#8)** (2026-11-20, **a3-2**): crashed at batch splitting.',
+    '- **[Session 62](digest:239) / [digest 240](digest:240)** (2026-12-07): failed with `400 Bad Request` ([chunk 790](chunk:790)).',
+    '',
+    '---',
+    '',
+    '### 2. Did any run have improvement data?',
+    '',
+    '**Throughput and acceptance metrics were recorded:**',
+    '- The successful Nov 19 MTP smoke run in **[session f85186fa](s:f85186fa#14)** recorded ~118 tokens/s.',
+    '- By contrast, **[session e9118dfd](s:e9118dfd#8)** ran at ~39 tokens/s. While **[session e9118dfd](s:e9118dfd#11)** notes no baseline was measured.',
+  ].join('\n');
+
+  const parsed = parseStewardAnswer(reply);
+  expect(parsed.references).toEqual([
+    's:f85186fa#14',
+    's:e9118dfd#8',
+    'digest:239',
+    'digest:240',
+    'chunk:790',
+    's:e9118dfd#11',
+  ]);
+  // Technical labels ("Session f85186fa", "Session 62", "digest 240", "chunk 790", etc.) are queued for human title upgrade.
+  expect(parsed.batches.flat()).toEqual([
+    'chunk:790',
+    'digest:239',
+    'digest:240',
+    's:e9118dfd#11',
+    's:e9118dfd#8',
+    's:f85186fa#14',
+  ]);
+  const doc = answerSections(parsed.blocks);
+  expect(doc?.sections.map(s => s.title)).toEqual([
+    '1. Is there any session with a successful speculative decoding run?',
+    '2. Did any run have improvement data?',
+  ]);
+  // Trailing horizontal divider at the end of section 1 is stripped cleanly.
+  expect(doc?.sections[0].blocks.at(-1)?.kind).not.toBe('divider');
 });
 
 test('Code fences preserve examples and never request titles for them', () => {

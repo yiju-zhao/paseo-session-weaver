@@ -19,11 +19,12 @@
 
 ## 环境要求
 
-运行 Paseo 的主机需要 Paseo 0.17 及以上版本与 Node.js 26+。从侧栏打开 **Session Weaver**，内置 **Setup** 向导会在两分钟内带你完成 **General**、**Sources**、**Projects**、**Models** 与 **System** 配置。
+运行 Paseo 的主机需要 Paseo 0.17 及以上版本与 Node.js 26+（若通过 Paseo 使用 OpenCode，同时需要 OpenCode 2.0.10+）。从侧栏打开 **Session Weaver**，内置 **Setup** 向导会在两分钟内带你完成 **General**、**Sources**、**Projects**、**Models** 与 **System** 配置，并在 Host Mode 引导中默认开启本机 **Paseo 工具注入**以确保 Paseo 分析模型与 **Ask Steward** 可调用插件工具（也可在 Paseo **Host Settings** 手动开启，或运行 CLI：Paseo 0.19+ 用 `paseo daemon config set daemon.tools.enabled true`，0.17–0.18 用 `paseo daemon config set daemon.mcp.injectIntoAgents true`）。
 
 本地中心默认仅监听 `127.0.0.1` 且全部接口需管理员认证（跨不可信网络通过 `http://` 配对 Client Mode 主机时请使用 Tailscale 等加密组网）。[查看数据读写与权限说明](https://github.com/yiju-zhao/paseo-session-weaver/blob/main/docs/data-access.md)。
 
 ## 数据访问与权限边界
 
 - **采集与存储**：读取你在 **Sources** 中勾选的本机或已配对 Paseo 主机会话并写入本地 SQLite 中心（已关闭与已归档会话默认仅同步元数据，按需开启历史导入）。在 **Remote center**（Client Mode）模式下，本机不启动 SQLite 或模型分析，而是通过 Bearer 认证的 HTTP/SSE 将请求转发至主中心并自动推送本机会话。
-- **Ask Steward**：仅在你主动调用时运行，并通过只读工具查询项目看板。其工具限制与确认机制取决于所选的 Steward Provider：选择 **Claude** 时，Session Weaver 通过 `disallowedTools` 禁用 Shell、文件编辑与子 Agent 工具，并通过 `PreToolUse` 钩子与 `permissions.ask` 强制要求每次向 Agent 排队发消息（`send_agent_prompt`）或创建默认模式 Agent（`create_agent`）前均由用户明确确认；其他 Steward Provider 不包含上述 Claude 专属钩子与禁用清单，而是沿用各自在 Paseo 中的权限模式（**Codex** 以 `auto` 模式配合 `sandbox_mode: 'read-only'` 只读沙箱并关闭联网搜索，**OpenCode** 以 `plan` 模式拒绝 `edit`、`bash`、`webfetch` 与 `task`，**Antigravity** 及其他 Provider 沿用各自默认 Paseo 权限并辅以系统提示词约束）。
+- **Paseo 工具注入配置**：在 Host Mode 的 **Setup** 向导（带有默认开启、可手动关闭的开关）或 **Settings → Models** 点击 **Enable** 时，Session Weaver 会通过本机 Paseo daemon 配置 RPC 开启 Paseo 工具注入（`daemon.tools.enabled` / `daemon.mcp.injectIntoAgents`），使分析 Worker 与 **Ask Steward** 能够调用插件工具。
+- **Ask Steward**：仅在你主动调用时运行，并通过只读工具查询项目看板。其工具限制与确认机制取决于所选的 Steward Provider：选择 **Claude** 时，Session Weaver 通过 `disallowedTools` 禁用 Shell、文件编辑与子 Agent 工具，并通过 `PreToolUse` 钩子与 `permissions.ask` 强制要求每次向 Agent 排队发消息（`send_agent_prompt`）或创建默认模式 Agent（`create_agent`）前均由用户明确确认；其他 Steward Provider 不包含上述 Claude 专属钩子与禁用清单，而是将各自的受控 Paseo 权限模式与 Session Weaver 的 `agent.permission.before` 守护钩子结合（自动放行只读看板与目录查询工具、拦截越权参数与受限工具请求，并将合规的协调请求留给用户确认：**Codex** 以 `auto` 模式配合 `approval_policy: 'on-request'`、`sandbox_mode: 'read-only'` 只读沙箱并关闭联网搜索，**OpenCode** 以 `plan` 模式关闭 `auto_accept` 并拒绝 `edit`、`bash`、`task`、`webfetch`、`websearch`、`codesearch`、`external_directory`、`repo_clone`、`todowrite` 与 `skill`，**Antigravity** 及其他 Provider 以 `default` 或非无人值守安全模式运行并辅以系统提示词约束）。

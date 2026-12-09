@@ -1,6 +1,7 @@
 import { expect, test, vi } from 'vitest';
 import { ModelCatalog } from '../../src/server/model-catalog.ts';
 import type { Providers, Settings } from '../../src/server/settings.ts';
+import { normalizeEffortOptions } from '../../src/shared/model-settings.ts';
 import { ENDPOINTS } from '../../src/understand/api-runner.ts';
 
 const KEY = 'sk-test-key-0001';
@@ -48,11 +49,86 @@ test('OpenAI: the model list comes from its endpoint with the key as a bearer to
   expect(requests[0]).toEqual({ url: 'https://api.openai.com/v1/models', headers: { authorization: 'Bearer ' + KEY } });
 });
 
-test('Anthropic on its API key account lists models by display name', async () => {
-  const { list, requests } = catalog({ [ENDPOINTS.anthropic + '/models?limit=1000']: { data: [{ id: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5' }] } },
-    { anthropic: { enabled: true, account: 'api_key' } }, { anthropic: KEY });
-  expect(await list('anthropic')).toMatchObject({ status: 'ready', models: [{ id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' }] });
+test('Anthropic on its API key account lists models by display name and includes effort capabilities only when declared', async () => {
+  const { list, requests } = catalog({
+    [ENDPOINTS.anthropic + '/models?limit=1000']: {
+      data: [
+        {
+          id: 'claude-opus-5-5',
+          display_name: 'Claude Opus 5.5',
+          capabilities: {
+            effort: {
+              supported: true,
+              low: { supported: true },
+              medium: { supported: true },
+              high: { supported: true },
+              xhigh: { supported: false },
+              max: { supported: true },
+            },
+          },
+        },
+        {
+          id: 'claude-sonnet-5-5',
+          display_name: 'Claude Sonnet 5.5',
+        },
+        {
+          id: 'claude-haiku-4-5',
+          display_name: 'Claude Haiku 4.5',
+          capabilities: { effort: { supported: false } },
+        },
+      ],
+    },
+  }, { anthropic: { enabled: true, account: 'api_key' } }, { anthropic: KEY });
+  expect(await list('anthropic')).toMatchObject({
+    status: 'ready',
+    models: [
+      {
+        id: 'claude-opus-5-5',
+        label: 'Claude Opus 5.5',
+        effortOptions: [
+          { id: 'low', label: 'Low' },
+          { id: 'medium', label: 'Medium' },
+          { id: 'high', label: 'High' },
+          { id: 'max', label: 'Max' },
+        ],
+      },
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+      { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
+    ],
+  });
+  const ready = await list('anthropic');
+  expect(ready.models[1]).not.toHaveProperty('effortOptions');
+  expect(ready.models[2]).not.toHaveProperty('effortOptions');
   expect(requests[0].headers).toEqual({ 'x-api-key': KEY, 'anthropic-version': '2023-06-01' });
+});
+
+test('normalizeEffortOptions drops synthetic default placeholders and empty lists while preserving provider-reported defaults', () => {
+  expect(normalizeEffortOptions(null, null)).toEqual({});
+  expect(normalizeEffortOptions([], null)).toEqual({});
+  expect(normalizeEffortOptions([{ id: 'default', label: 'Default', isDefault: true }], 'default')).toEqual({});
+  expect(normalizeEffortOptions([
+    { id: 'default', label: 'Default', isDefault: true },
+    { id: 'low', label: 'low' },
+    { id: 'high', label: 'high' },
+    { id: 'low', label: 'duplicate' },
+  ], 'default')).toEqual({
+    effortOptions: [
+      { id: 'low', label: 'low' },
+      { id: 'high', label: 'high' },
+    ],
+  });
+  expect(normalizeEffortOptions([
+    { id: 'low', label: 'Low' },
+    { id: 'medium', label: 'Medium', isDefault: true },
+    { id: 'xhigh', label: 'Extra High', description: 'Deep reasoning' },
+  ], 'medium')).toEqual({
+    effortOptions: [
+      { id: 'low', label: 'Low' },
+      { id: 'medium', label: 'Medium', isDefault: true },
+      { id: 'xhigh', label: 'Extra High', description: 'Deep reasoning' },
+    ],
+    defaultEffort: 'medium',
+  });
 });
 
 test('Gemini: only chat models that generate content, named without the models/ prefix and without non-tool families', async () => {

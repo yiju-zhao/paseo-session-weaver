@@ -1,4 +1,4 @@
-import type { CatalogModel, ModelProvider, ProviderCatalog } from '../shared/model-settings.ts';
+import { normalizeEffortOptions, type CatalogModel, type ModelProvider, type ProviderCatalog } from '../shared/model-settings.ts';
 import { directAccess, ENDPOINTS, httpFailureMessage } from '../understand/api-runner.ts';
 import type { DirectProvider, Settings } from './settings.ts';
 
@@ -47,10 +47,29 @@ const openAiModels: Listing = async ({ baseUrl, key }, fetchImpl) =>
 /** An endpoint of the user's choice: nothing is known about its names, so every entry stays. */
 const customModels: Listing = async ({ baseUrl, key }, fetchImpl) =>
   listed(await getJson(baseUrl + '/models', { authorization: 'Bearer ' + key }, fetchImpl));
+const ANTHROPIC_EFFORT_TIERS = [
+  ['low', 'Low'],
+  ['medium', 'Medium'],
+  ['high', 'High'],
+  ['xhigh', 'Extra High'],
+  ['max', 'Max'],
+] as const;
+
+function anthropicEffortCatalog(model: Record<string, unknown>) {
+  const effort = record(record(model.capabilities)?.effort);
+  if (effort?.supported !== true) return {};
+  const supported = ANTHROPIC_EFFORT_TIERS.flatMap(([id, label]) =>
+    record(effort[id])?.supported === true ? [{ id, label }] : [],
+  );
+  return normalizeEffortOptions(supported);
+}
+
 const anthropicModels: Listing = async ({ key }, fetchImpl) =>
   list((await getJson(ENDPOINTS.anthropic + '/models?limit=1000', { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, fetchImpl)).data).flatMap((raw) => {
     const model = record(raw);
-    return typeof model?.id === 'string' ? [{ id: model.id, label: typeof model.display_name === 'string' ? model.display_name : model.id }] : [];
+    return typeof model?.id === 'string'
+      ? [{ id: model.id, label: typeof model.display_name === 'string' ? model.display_name : model.id, ...anthropicEffortCatalog(model) }]
+      : [];
   });
 const geminiModels: Listing = async ({ key }, fetchImpl) =>
   list((await getJson(ENDPOINTS.gemini + '/models?pageSize=1000', { 'x-goog-api-key': key }, fetchImpl)).models).flatMap((raw) => {

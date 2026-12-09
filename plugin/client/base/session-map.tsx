@@ -10,6 +10,8 @@ import { Pressable, Text, View } from 'react-native';
 
 import { baseSessionMap, boardSessionMaps } from '../../shared/base.ts';
 import { BASE_QUERY_PREFIX } from '../center-state.ts';
+import { useStewardDock } from '../steward-store.ts';
+import { useOpenSteward } from '../steward.tsx';
 
 import { projectRoute, recordRoute, SCREENS } from './address.ts';
 import { BaseSurface, useBase, useBaseQuery } from './data.ts';
@@ -465,7 +467,9 @@ function SessionOverviewSection({
 
 /** Unified full-width header bar when Session Map is opened as a standalone dashboard screen. */
 function StandaloneHeader({ map, onOpen }: { map: SessionMap | undefined; onOpen: (() => void) | undefined }): ReactElement {
-  const { openScreen } = useBase();
+  const { host, openScreen } = useBase();
+  const dock = useStewardDock(host.id);
+  const openSteward = useOpenSteward();
   const project = map?.projects[0];
   const back = project
     ? { label: project.title, onPress: () => openScreen(projectRoute(project.id)) }
@@ -480,12 +484,22 @@ function StandaloneHeader({ map, onOpen }: { map: SessionMap | undefined; onOpen
       </Txt>
     </View>
   );
+  const rightActions = (!dock.open || onOpen) ? <>
+    {!dock.open && (
+      <Button
+        kind="line"
+        label={dock.activeAgentId ? 'Back to Steward' : 'Ask Steward'}
+        onPress={() => openSteward()}
+      />
+    )}
+    {onOpen && <Button kind="primary" label="Open in Paseo ›" onPress={onOpen} />}
+  </> : undefined;
   return (
     <HeaderBar
       back={back}
       title={map?.title ?? 'Session map'}
       meta={meta}
-      right={onOpen && <Button kind="primary" label="Open in Paseo ›" onPress={onOpen} />}
+      right={rightActions}
     />
   );
 }

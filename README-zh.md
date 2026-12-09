@@ -70,8 +70,9 @@
 ## 安装方式
 
 ### 环境要求
-- [Paseo](https://paseo.sh) **0.17 及以上**
+- [Paseo](https://paseo.sh) **0.17.0 及以上**（如通过 Paseo 使用 OpenCode，同时需要 **OpenCode 2.0.10 及以上**）
 - **Node.js 26 及以上**（依赖内置 `node:sqlite`）
+- **开启本机 Paseo 工具注入**（使用 **Paseo** 分析模型或 **Ask Steward** 时必须开启；走完 Host Mode 配置向导时默认自动打开，详见下方[开启 Paseo 工具注入](#开启-paseo-工具注入)）
 
 ### 方式一：通过 Paseo 插件商店安装（推荐）
 
@@ -113,8 +114,29 @@ paseo plugin reload task-manager
 ### 交互式配置向导（推荐）
 1. 全新安装后从 Paseo 左侧栏打开 **Session Weaver**，会自动弹出 **2 分钟配置向导**（也可随时在 **Settings → General → Setup** 或 ⌘K 搜索 **Session Weaver: Set up again** 打开）。
 2. 在主力常开机器选择 **Host Mode（主中心）**，在其他辅助机器选择 **Client Mode（伴侣端）**。
-3. 按引导勾选要采集的主机（或粘贴 `sw-pair://` 配对码）、启用并 **Test** 模型服务商（推荐开启 **Paseo** 免 Key 复用本机已就绪的 Claude / Codex / OpenCode / Antigravity 模型），最后浏览 5 个常用入口即可完成。
+3. 按引导勾选要采集的主机（或粘贴 `sw-pair://` 配对码）、启用模型服务商（推荐开启 **Paseo** 免 Key 复用本机已就绪的 Claude / Codex / OpenCode / Antigravity 模型），并保持 **为 Agent 开启 Paseo 工具注入** 处于开启状态（默认开启，点击「继续」或完成配置时将自动为本机 Paseo 打开，无需重启）。
 4. 在任意对话输入框上方点击 **Map**，或进入 **Home** 查看 **Focus** / **Later** 项目看板。
+
+### 开启 Paseo 工具注入
+
+Session Weaver 的 **Paseo** 后台分析 Worker 与 **Ask Steward** 依赖 Paseo 向 Agent 会话注入插件工具（`submit_analysis`、`read_probe`、`pm_*`）。如果宿主机 Paseo 关闭了工具注入，Paseo 会静默丢弃插件工具，导致分析失败或 **Settings → Models → Test** 未收到工具回调（测试失败时插件会自动检测本机配置并给出排查提示及一键 **Enable Paseo tools** 按钮）。
+
+走完 Host Mode 的 **2 分钟配置向导** 会默认自动打开；如果你跳过了向导或需要手动调整，有两种开启方式：
+
+#### 方式一：通过 Paseo App 界面开启（推荐）
+在 Host Mode 主机上打开 Paseo 的 **Host Settings（主机设置）**，开启 **Enable Paseo tools**；或在 Session Weaver 的 **Settings → Models** 提示条中直接点击 **Enable** 一键开启。
+
+#### 方式二：通过 Paseo CLI 开启（不同版本命令区别）
+Paseo 从 **0.19.0** 开始将配置键名统一为 `daemon.tools.enabled`，不同版本 CLI 命令有所区别：
+
+| Paseo 版本 | 对应 CLI 命令 | 说明 |
+| --- | --- | --- |
+| **Paseo `>= 0.19.0`**（`0.19.x` / `0.20.x`） | `paseo daemon config set daemon.tools.enabled true` | 官方推荐的新键名；旧键 `daemon.mcp.injectIntoAgents` 仍保留兼容映射。 |
+| **Paseo `0.17.0 ~ 0.18.2`** | `paseo daemon config set daemon.mcp.injectIntoAgents true` | 尚未引入 `daemon.tools.enabled`（执行新键会报错 `Unknown configuration path: daemon.tools.enabled`），须使用旧键名。 |
+
+- 上述 CLI 命令会自动热重载正在运行的 Paseo daemon，无需重启。
+- 如果 `~/.paseo/config.json` 中手动将 `daemon.mcp.enabled` 设为 `false`，需先改回 `true` 并重启 Paseo daemon。
+- 如果在 Paseo 中选用 **OpenCode** 跑分析或 Steward，还需要 **OpenCode `>= 2.0.10`** 以支持 Paseo OpenCode v2 工具桥接。
 
 ### 接入其他机器（Client Mode）
 1. 在 **Host Mode** 机器打开 **Settings → System**，开启 **Accept client hosts**，点击 **Copy pairing code** 复制一键 **`sw-pair://`** 配对码。
@@ -129,7 +151,7 @@ paseo plugin reload task-manager
 - **本地优先存储**：Host Mode 下，会话元数据、对话正文和有上限限制的工具详情均保存在本地 SQLite 数据库（`~/.local/state/paseo-task-manager/<serverId>/`），配置与 `0600` 权限密钥文件位于 `~/.config/paseo-task-manager/<serverId>/`。
 - **接口鉴权**：本地中心默认仅监听 `127.0.0.1`（在 **Settings → System** 开启 **Accept client hosts** 后才监听局域网网卡），所有 HTTP 读写接口均要求管理员认证（Bearer `userToken` 或登录会话 Cookie）。
 - **被动采集**：采集过程不会向正在运行的 Agent 发送消息，也不会自行产生模型费用；模型调用仅发生在你主动启用的 Provider 上（会将对话节选发送给对应模型服务商）。
-- **受限后台分析与 Steward**：临时 Paseo 分析 Worker 以各 Provider 原生只读/受限模式运行，结束后立即归档 Agent 及临时 `analysis` workspace；**Ask Steward** 使用只读项目看板工具，选择 **Claude** 时禁用 Shell 与文件编辑工具且向 Agent 发消息或创建默认模式 Agent 均需用户逐次确认，其他 Steward Provider 则沿用各自在 Paseo 中的权限模式（Codex 只读沙箱、OpenCode `plan` 模式拒绝 edit/bash/webfetch/task、Antigravity 等沿用默认权限）。
+- **受限后台分析与 Steward**：临时 Paseo 分析 Worker 以各 Provider 原生只读或受控安全模式运行（不使用 `full-access` 或无人值守模式，权限请求仅自动放行本任务附带的分析工具、其余全部拒绝），结束后立即归档 Agent 及临时 `analysis` workspace；**Ask Steward** 使用只读项目看板工具，选择 **Claude** 时禁用 Shell 与文件编辑工具且向 Agent 发消息或创建默认模式 Agent 均需用户逐次确认，其他 Steward Provider 则将受控 Paseo 权限模式（Codex `approval_policy: 'on-request'` + 只读沙箱、OpenCode `plan` 模式关闭 `auto_accept` 并拒绝修改/Shell/联网工具、Antigravity `default` 模式）与 Session Weaver 的 `agent.permission.before` 守护钩子结合（自动放行只读看板与目录查询工具、拦截受限工具与越权参数，并将合规协调请求留给用户确认）。
 
 更多插件技术与运维说明详见 [plugin/README-zh.md](plugin/README-zh.md)（[English](plugin/README.md)）与 [plugin/OVERVIEW.zh-CN.md](plugin/OVERVIEW.zh-CN.md)（[English](plugin/OVERVIEW.md)）。
 

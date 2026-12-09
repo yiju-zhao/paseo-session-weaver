@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { OnboardingStore } from '../server/onboarding.ts';
 import {
   applyOnboarding, classifyInstall, finishSetupLine, initialOnboarding, OFFER_MS, offerVisible,
-  onboardingView, setupEntryState, setupOwner, setupPopup, setupSteps, shownStep,
+  onboardingView, setupEntryState, setupOwner, setupPopup, setupSteps, shouldAutoEnablePaseoTools, shownStep,
 } from '../shared/onboarding.ts';
 import {
   clearSetupClosed, isSetupClosed, markSetupClosed,
@@ -94,6 +94,16 @@ describe('onboarding state machine & install classification', () => {
 
     expect(setupOwner(null, 'home')).toBe('home');
     expect(setupOwner('home', 'settings')).toBe('home');
+  });
+
+  it('auto-enables Paseo tools during Host Mode setup only when default-on toggle stays checked and host is disabled or pending', () => {
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: true, status: 'disabled' })).toBe(true);
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: true, status: undefined })).toBe(true);
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: true, status: 'enabled' })).toBe(false);
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: true, status: 'mcp_disabled' })).toBe(false);
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: true, status: 'unavailable' })).toBe(false);
+    expect(shouldAutoEnablePaseoTools({ mode: 'host', autoEnable: false, status: 'disabled' })).toBe(false);
+    expect(shouldAutoEnablePaseoTools({ mode: 'client', autoEnable: true, status: 'disabled' })).toBe(false);
   });
 });
 

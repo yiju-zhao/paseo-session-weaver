@@ -66,6 +66,7 @@ describe('center-state canonical query keys and cache alignment', () => {
       { queryKey: queryKeys.modelsPrefix },
       { queryKey: queryKeys.modelCatalogPrefix },
       { queryKey: queryKeys.providerProbePrefix },
+      { queryKey: queryKeys.paseoToolsPrefix },
       { queryKey: queryKeys.remoteConfigPrefix },
     ]);
   });
@@ -121,6 +122,15 @@ describe('center-state canonical query keys and cache alignment', () => {
     ]);
     expect(queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'analysis')).toEqual(
       queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5'),
+    );
+    expect(queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'analysis', 'high')).toEqual([
+      'task-manager-probe', 'host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'effort:high',
+    ]);
+    expect(queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'steward', 'xhigh')).toEqual([
+      'task-manager-probe', 'host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'steward', 'effort:xhigh',
+    ]);
+    expect(queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'analysis', 'low')).not.toEqual(
+      queryKeys.providerProbe('host-a', 'paseo', 'v1', 'claude/claude-opus-5-5', 'analysis', 'high'),
     );
 
     expect(queryKeys.hostDirectory('srv_1')).toEqual(['task-manager-host-directory', 'srv_1']);

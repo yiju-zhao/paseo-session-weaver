@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { agentSdkRunner, DEFAULT_LLM_TIMEOUT_MS } from '../../src/understand/agent-sdk.ts';
+import { agentSdkRunner, buildQueryOptions, DEFAULT_LLM_TIMEOUT_MS } from '../../src/understand/agent-sdk.ts';
 import type { LlmCall } from '../../src/understand/llm.ts';
 
 // The runner imports the SDK lazily, so a mock registered here replaces what it gets. Nothing in this file
@@ -127,4 +127,18 @@ test('the runner retains an assistant refusal stop even without an assistant err
 test('a provider AUP error thrown before result is a refusal', async () => {
   sdk.query.mockImplementation(() => { throw new Error("API Error: Haiku 5.5 can't help with this. https://www.anthropic.com/legal/aup"); });
   expect(await agentSdkRunner({})(call)).toMatchObject({ ok: false, kind: 'refused' });
+});
+
+test('buildQueryOptions forwards effort levels, maps off to disabled thinking, and omits both when unset', () => {
+  const plain = buildQueryOptions(sdk as never, call, {});
+  expect(plain.effort).toBeUndefined();
+  expect(plain.thinking).toBeUndefined();
+
+  const high = buildQueryOptions(sdk as never, { ...call, effort: 'high' }, {});
+  expect(high.effort).toBe('high');
+  expect(high.thinking).toBeUndefined();
+
+  const off = buildQueryOptions(sdk as never, { ...call, effort: 'off' }, {});
+  expect(off.effort).toBeUndefined();
+  expect(off.thinking).toEqual({ type: 'disabled' });
 });
