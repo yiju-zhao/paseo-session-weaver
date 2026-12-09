@@ -1,3 +1,8 @@
+**December 9, 2026 · v0.2.11 — New Features & Improvements**
+
+- **settings**: Unify connected Paseo hosts in Sources and filter disconnected hosts from Dashboard.
+- **steward**: Native Ask Steward workbench, Paseo history, permission policy, and Paseo tools config.
+
 **December 8, 2026 · v0.2.10 — OpenCode Paseo Tool Naming Fix (PR #1)**
 
 - **Provider-Accurate Paseo Tool Names on OpenCode**: Added `exposedToolName(provider, name)` so analysis worker prompts, `agent.open.before` instructions, structured-output retry nudges, **Settings → Models → Test** probes, and **Ask Steward** instructions name Paseo agent tools exactly as each provider exposes them (`paseo_<name>` on OpenCode, `mcp__paseo__<name>` on Claude, bare name elsewhere) — fixing `Worker ended without submitting its analysis.` (`bad_output`) failures and enabling OpenCode Steward board tool calls (`paseo_pm_*`). Thanks to `@RRaAy-H` (#1).

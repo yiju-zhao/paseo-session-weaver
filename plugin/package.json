@@ -1,6 +1,6 @@
 {
   "name": "task-manager",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "private": true,
   "type": "module",
   "description": "Weave Paseo agent sessions into modular project pages, live session maps, weekly reviews, and Steward Q&A across your hosts.",
