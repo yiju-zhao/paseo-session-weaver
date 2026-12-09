@@ -1,7 +1,9 @@
-**December 9, 2026 · v0.2.11 — New Features & Improvements**
+**December 9, 2026 · v0.2.11 — Native Ask Steward Workbench, First-Principles Settings & Connected-Only Paseo Hosts**
 
-- **settings**: Unify connected Paseo hosts in Sources and filter disconnected hosts from Dashboard.
-- **steward**: Native Ask Steward workbench, Paseo history, permission policy, and Paseo tools config.
+- **Native Ask Steward Workbench & Paseo History**: Replaced the timeline hook with a native, persistent Ask Steward workbench that docks across Dashboard navigation, runs Steward agents in the background (excluded from session collection), restores Paseo-backed chat history with live streaming/tool status and inline permission approvals, and adds richer interactive tables, tabs, charts, and flow rendering.
+- **First-Principles Settings & Connected-Only Paseo Hosts**: Consolidated local/paired Paseo daemons and active Client Mode `Client push` companions (deduplicated by `serverId`, with real `last_sync` and per-host weaving progress/pause) into **Settings → Sources**; streamlined **Settings → Projects** to pure weaving rules, map language, and areas; moved disconnected/legacy host data cleanup into a collapsed drawer under **Settings → System → Database**; and filtered Dashboard, Project Pages, and session host tags to currently connected Paseo daemons only.
+- **Paseo Agent Tools Auto-Setup & Reasoning Effort**: Host Mode onboarding now enables Paseo agent tools by default (`daemon.tools.enabled` / `daemon.mcp.injectIntoAgents`), **Settings → Models → Test** detects disabled Paseo tools with one-click enablement, analysis and Steward models support provider-aware reasoning `effort`, and README/docs cover both UI and Paseo `<0.19` vs `>=0.19` CLI setup.
+- **Module Auto-Fill & Short Session Titles**: Automatically backfills empty project progress/Goal modules from existing chapters and ledgers, generates concise short display titles for sessions without raw IDs, orders decisions newest-first, improves Antigravity short ID resolution, and restores Rolldown/Vite preview builds.
 
 **December 8, 2026 · v0.2.10 — OpenCode Paseo Tool Naming Fix (PR #1)**
 
