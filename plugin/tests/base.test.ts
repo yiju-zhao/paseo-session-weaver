@@ -343,6 +343,21 @@ test('An item address opens one item of a turn, a page at a time, with the kind 
   expect((await call('record', { address: address + '#1.1' })).value).toMatchObject({ item_kind: 'user', text: readItem(center.db, 'abcd1234', 1, 1, { offset: 0 }).text });
 });
 
+test('A record whose detail the center cleared says so in English; agents keep reading it in Chinese.', async () => {
+  center.db.exec("UPDATE source_events SET meta=json_set(coalesce(meta, '{}'), '$.detail_cleared_at', 'fixture') WHERE kind='assistant'");
+  const turn = (await call('record', { address: address + '#1' })).value;
+  expect(turn.items[1]).toMatchObject({ cleared: true, detail: 'The center cleared this detail.' });
+  expect((await call('record', { address: address + '#1.2' })).value).toMatchObject({ missing: true, text: 'The original is not stored in the center.' });
+  expect(readTurn(center.db, 'abcd1234', 1).items[1].detail).toBe('中心已清除这段详情');
+  expect(readItem(center.db, 'abcd1234', 1, 2, { offset: 0 }).text).toBe('原文不在库里');
+});
+
+test("A tool's record labels its input and output in English; agents keep the Chinese labels.", async () => {
+  center.db.exec(`UPDATE source_events SET kind='tool', meta=json_object('tool', json_object('name', 'shell', 'input', 'ls', 'output', 'a.txt', 'error', NULL, 'status', 'completed', 'exit_code', 0)) WHERE kind='assistant'`);
+  expect((await call('record', { address: address + '#1.2' })).value).toMatchObject({ text: '[Input]\nls\n\n[Output]\na.txt' });
+  expect(readItem(center.db, 'abcd1234', 1, 2, { offset: 0 }).text).toBe('【输入】\nls\n\n【输出】\na.txt');
+});
+
 test('A chapter address opens the chapter with the outline of its turns.', async () => {
   const chapter = (await call('record', { address: address + '#c1' })).value;
   expect(chapter).toMatchObject({ kind: 'chapter', address: address + '#c1', session: address, session_title: 'Importer work', earlier: 0,

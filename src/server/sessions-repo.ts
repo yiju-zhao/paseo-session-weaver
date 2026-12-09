@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { TITLE_MAX_CJK_CHARS, titleLength } from '../domain/modules/definition.ts';
 import type { ChunkPush, LiveStatus, SnapshotPush, SnapshotSession } from '../shared/protocol.ts';
-import { assignShortIds, parseSessionKey, pendingKey, shortIdSource } from '../shared/session-key.ts';
+import { assignShortIds, isShortIdOf, parseSessionKey, pendingKey } from '../shared/session-key.ts';
 import { transaction } from './db.ts';
 
 import { claimContentOwner, reconsiderOwner } from './content-owner.ts';
@@ -52,6 +53,7 @@ export type SessionRow = {
   content_owner: string | null;
 };
 
+/** `title` is what the session is called where it is shown (`displayTitle`), not Paseo's own. */
 export type SessionView = SessionRow & {
   short_id: string;
   effective_status: EffectiveStatus;
@@ -321,6 +323,38 @@ export function maxOffset(db: DatabaseSync, sessionKey: string, sourceId?: strin
   return row.m;
 }
 
+/** A UUID or a hex hash of twelve digits or more: an id that tells a reader nothing in a title. */
+export const TITLE_ID = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b/iu;
+/** One CJK character or one run of other non-space characters at the end of a text: what shortening drops first. */
+const LAST_TOKEN = /\s*(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]|[^\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+)$/u;
+/** Splices into SQL after `FROM sessions s`: the map's title, and the opening of the session's first message. */
+const TITLE_SOURCES = `(SELECT m.title FROM session_maps m WHERE m.session_key = s.key) AS map_title,
+  (SELECT substr(e.text, 1, 2000) FROM turn_items i JOIN source_events e ON e.id = i.latest_event
+   WHERE i.session_key = s.key AND e.kind = 'user' ORDER BY i.n, i.first_event LIMIT 1) AS opening`;
+
+/**
+ * What a session is called wherever its title is shown. Paseo titles a session with the start of its first message,
+ * so a title that is not how that message begins was set by the user, and wins. Otherwise the short title written
+ * with the session's map; before there is one, Paseo's title without the ids it quotes, cut to the length of a title.
+ */
+function displayTitle(session: { title: string | null; map_title: string | null; opening: string | null }): string {
+  const spaced = (text: string): string => text.replace(/\s+/gu, ' ').trim();
+  const given = spaced(session.title ?? '');
+  const isUsers = given !== '' && session.opening !== null && !spaced(session.opening).startsWith(given.replace(/(?:…|\.\.\.)$/u, ''));
+  if (isUsers) return given;
+  if (session.map_title !== null) return session.map_title;
+  let shown = spaced(given.replace(new RegExp(TITLE_ID, 'giu'), ' '));
+  if (titleLength(shown) <= TITLE_MAX_CJK_CHARS) return shown;
+  while (titleLength(shown + '…') > TITLE_MAX_CJK_CHARS) shown = shown.replace(LAST_TOKEN, '');
+  return shown + '…';
+}
+
+/** Every session's display title (see `displayTitle`) by key, for reads that list sessions by key alone. */
+export function sessionTitles(db: DatabaseSync): Map<string, string> {
+  const rows = db.prepare(`SELECT s.key, s.title, ${TITLE_SOURCES} FROM sessions s`).all() as Array<{ key: string; title: string | null; map_title: string | null; opening: string | null }>;
+  return new Map(rows.map((row) => [row.key, displayTitle(row)]));
+}
+
 /** Sessions ordered live first, then most recently seen. */
 export function listSessions(
   db: DatabaseSync,
@@ -343,26 +377,27 @@ export function getSession(db: DatabaseSync, key: string, now: Date): SessionVie
 /** Sessions whose short id equals `shortId` or whose native id (terminal id if pending) starts with it. */
 export function findByShortId(db: DatabaseSync, shortId: string, now: Date): SessionView[] {
   if (shortId === '') return [];
-  return loadViews(db, now).filter((v) => v.short_id === shortId || shortIdSource(v.key).startsWith(shortId));
+  return loadViews(db, now).filter((v) => v.short_id === shortId || isShortIdOf(shortId, v.key));
 }
 
 /** All sessions as views; short ids are computed over every session in the database. */
 function loadViews(db: DatabaseSync, now: Date): SessionView[] {
   const rows = db
     .prepare(
-      `SELECT s.*, (SELECT count(*) FROM chunks c WHERE c.session_key = s.key) AS chunk_count
+      `SELECT s.*, (SELECT count(*) FROM chunks c WHERE c.session_key = s.key) AS chunk_count, ${TITLE_SOURCES}
        FROM sessions s
        ORDER BY s.lifecycle = 'live' DESC, s.last_seen DESC, s.key`,
     )
-    .all() as Array<SessionRow & { chunk_count: number }>;
+    .all() as Array<SessionRow & { chunk_count: number; map_title: string | null; opening: string | null }>;
   const shortIds = assignShortIds(rows.map((r) => r.key));
   const ctx = loadStatusContext(db, now);
-  return rows.map((row) => {
+  return rows.map(({ map_title, opening, ...row }) => {
     const sources = ctx.observations.get(row.key) ?? [];
     const effective = statusIn(ctx, row, now);
     const state = sessionState(row, effective, sources);
     return {
       ...row,
+      title: displayTitle({ title: row.title, map_title, opening }),
       short_id: shortIds.get(row.key)!,
       effective_status: effective,
       bucket: state.bucket,

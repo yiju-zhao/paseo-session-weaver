@@ -238,8 +238,9 @@ function ProjectCard({ line, variant, filter, selectedHosts }: {
   const isQuiet = line.health === 'quiet';
   const tone = isQuiet ? 'muted' : 'normal';
   const summary = line.sentence ?? line.position;
-  const progressTag = compactPositionTag(line.position, line.sentence);
   const showNext = !isQuiet && line.next_step !== null && line.next_step !== summary;
+  // While the progress module is empty the position stands in with the Next item, which the card's Next line already says.
+  const progressTag = showNext && line.position?.endsWith(line.next_step!) ? null : compactPositionTag(line.position, line.sentence);
   const accentEdge = isAttention ? colors.statusWarning : line.health === 'moving' ? colors.accent : undefined;
 
   return (

@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ItemState, ModuleId } from '../domain/modules/definition.ts';
 import { listLabel, slotOf } from '../domain/modules/templates.ts';
 import type { TemplateId } from '../domain/modules/templates.ts';
+import { sessionTitles } from './sessions-repo.ts';
 import { assignShortIds } from '../shared/session-key.ts';
 
 /** `projects`: projects and their module items. `records`: what was said, messages and digests. */
@@ -114,7 +115,7 @@ export function searchBase(db: DatabaseSync, query: string, area?: string): Base
   const records = searchContext(db, query, { scope: 'records', area, limit: BASE_SEARCH_LIMIT });
   const project = db.prepare('SELECT title FROM projects WHERE id = ?');
   const item = db.prepare('SELECT m.module, m.slot, m.state, p.title, p.template FROM module_items m JOIN projects p ON p.id = m.project_id WHERE m.id = ?');
-  const session = db.prepare('SELECT title FROM sessions WHERE key = ?');
+  const sessions = sessionTitles(db);
   const titleOf = (id: string): string => String(project.get(id)!.title);
   return [
     ...ledger.filter((hit) => hit.kind === 'project').map((hit) => ({ kind: 'project' as const, project_id: hit.ref, title: titleOf(hit.ref), snippet: hit.snippet })),
@@ -126,7 +127,7 @@ export function searchBase(db: DatabaseSync, query: string, area?: string): Base
       };
     }),
     ...records.map((hit) => ({
-      kind: hit.kind as 'message' | 'digest', address: hit.source_ref ?? hit.ref, session_title: (session.get(hit.session_key!)?.title as string | null | undefined) || null,
+      kind: hit.kind as 'message' | 'digest', address: hit.source_ref ?? hit.ref, session_title: sessions.get(hit.session_key!) || null,
       project_id: hit.project_id, project_title: hit.project_id === null ? null : titleOf(hit.project_id), at: hit.ts, snippet: hit.snippet,
     })),
   ];

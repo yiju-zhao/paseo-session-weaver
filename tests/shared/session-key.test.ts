@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { assignShortIds, crossMachineKey, makeSessionKey, paseoPendingKey, parseSessionKey, pendingKey } from '../../src/shared/session-key.ts';
+import { assignShortIds, crossMachineKey, isShortIdOf, makeSessionKey, paseoPendingKey, parseSessionKey, pendingKey, shortIdSource } from '../../src/shared/session-key.ts';
 
 test('native key', () => {
   expect(makeSessionKey('claude', '5d27595b-908e-4fe5-9283-890acdbd075f'))
@@ -34,4 +34,17 @@ test('a cross-machine key stays apart from the plain native key, and short ids s
   expect(parseSessionKey(other)).toEqual({ kind: 'native', agentKind: 'claude', nativeId: '0d67da1f-aaaa@gx10-090e' });
   const ids = assignShortIds([plain, other]);
   expect(ids.get(plain)).not.toBe(ids.get(other));
+});
+test('a plugin provider session takes its short id from its own session id, not from Paseo\'s handle around it', () => {
+  const handle = (id: string) => `plugin:{"version":1,"data":{"sessionId":"${id}"}}`;
+  const first = makeSessionKey('antigravity', handle('3f1c9a2e-1111-4aaa-8bbb-000000000001'));
+  const second = makeSessionKey('antigravity', handle('3f1c9a2e-2222-4aaa-8bbb-000000000002'));
+  const elsewhere = crossMachineKey('antigravity', handle('7d0b44e1-3333-4aaa-8bbb-000000000003'), 'studio');
+  const ids = assignShortIds([first, second, elsewhere]);
+  expect([ids.get(first), ids.get(second), ids.get(elsewhere)]).toEqual(['3f1c9a2e-1', '3f1c9a2e-2', '7d0b44e1']);
+  expect(shortIdSource(elsewhere)).toBe('7d0b44e1-3333-4aaa-8bbb-000000000003@studio');
+  // An address stored while the short id was cut from the whole handle still names its session, and only it.
+  expect(isShortIdOf('3f1c9a2e-2', second)).toBe(true);
+  expect(isShortIdOf('plugin:{"version":1,"data":{"sessionId":"3f1c9a2e-2', second)).toBe(true);
+  expect(isShortIdOf('plugin:{"version":1,"data":{"sessionId":"3f1c9a2e-2', first)).toBe(false);
 });

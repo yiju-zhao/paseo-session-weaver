@@ -13,6 +13,8 @@ import { loadProject } from '../projects-ops.ts';
 import { OpRejected } from '../types.ts';
 import { foldLine, line } from './definition.ts';
 import type { ModuleId, SlotDefinition } from './definition.ts';
+import { alignedWithBaseline } from './progress.ts';
+import type { ExperimentContent } from './progress.ts';
 import { MODULES, modulesOf, slotOf } from './templates.ts';
 import type { TemplateId } from './templates.ts';
 
@@ -98,10 +100,21 @@ function checkReferences(ctx: OpContext, list: List, slot: SlotDefinition, conte
 }
 
 /**
+ * An AI's run of Experiments that names the baseline's metric or unit another way takes the baseline's spelling, so
+ * the page can say how far it is from the baseline; a field the user set (`kept`) stays theirs.
+ */
+function alignRun(ctx: OpContext, list: List, content: Content, kept: string[]): Content {
+  if (!ctx.ai || list.module !== 'experiments' || list.slot === 'baseline') return content;
+  const [baseline] = activeItems(ctx, { ...list, slot: 'baseline' });
+  if (baseline === undefined) return content;
+  return alignedWithBaseline(content as ExperimentContent, JSON.parse(baseline.content) as ExperimentContent, kept);
+}
+
+/**
  * When the conversation a source points at happened; `null` for a source that is not a turn, chapter, chunk or digest
  * we hold. A chapter counts by its last turn: one still being written is as new as what was last said in it.
  */
-function sourceTime(db: DatabaseSync, source: string): number | null {
+export function sourceTime(db: DatabaseSync, source: string): number | null {
   const turn = /^s:([^\s#]+)#([1-9]\d*)$/.exec(source);
   const chapter = parseChapterAddress(source);
   let row: { at: string | null } | undefined;
@@ -157,7 +170,7 @@ function addItem(ctx: OpContext, args: OpArgs<'add_module_item'>): { id: string 
   }
   const list: List = { project: args.project, module: args.module, slot: args.slot };
   const slot = loadSlot(args.module, args.slot);
-  const content = parseContent(slot, args.content);
+  const content = alignRun(ctx, list, parseContent(slot, args.content), []);
   checkSources(ctx.evidence);
   checkReferences(ctx, list, slot, content, null);
 
@@ -210,7 +223,7 @@ function editItem(ctx: OpContext, args: OpArgs<'edit_module_item'>): { id: strin
   const slot = loadSlot(module, String(row.slot));
   const current = JSON.parse(String(row.content)) as Content;
   const given = args.content ?? {};
-  const content = parseContent(slot, { ...current, ...given });
+  const content = alignRun(ctx, { project: args.project, module, slot: slot.id }, parseContent(slot, { ...current, ...given }), readLocks(row));
   const changed = Object.keys(given).filter((key) => JSON.stringify(content[key]) !== JSON.stringify(current[key]));
   const locked = changed.filter((key) => readLocks(row).includes(key));
   if (ctx.ai && locked.length > 0) {

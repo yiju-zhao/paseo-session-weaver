@@ -66,6 +66,11 @@ export type SlotDefinition = {
   headline: string;
   /** A field holding ids of other items of this module, which must be live items of `slot`. */
   refers?: { field: string; slot: string };
+  /**
+   * A date field that orders the shown items, newest first, for a list read as a history (Decisions). Which items are
+   * shown is still decided by rank, so the fold keeps below the line what it would anyway.
+   */
+  newestFirst?: string;
 };
 
 export type ModuleDefinition = {

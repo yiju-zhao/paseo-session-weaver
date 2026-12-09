@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { ContextAddressError, parseAddress, parseChapterAddress, type Address } from '../../src/context/address.ts';
-import { MAX_MERGE_HOPS } from '../../src/server/sessions-repo.ts';
-import { shortIdSource } from '../../src/shared/session-key.ts';
+import { MAX_MERGE_HOPS, sessionTitles } from '../../src/server/sessions-repo.ts';
+import { isShortIdOf } from '../../src/shared/session-key.ts';
 import { opLabel } from '../client/labels.ts';
 
 // Each query looks up primary keys and returns only the metadata needed by a link.
@@ -26,9 +26,9 @@ type Session = { key: string; title: string | null; merged_into: string | null }
 type CitedSession = { ref: string; address: Address };
 
 function sessionDirectory(db: DatabaseSync) {
-  const rows = db.prepare('SELECT key, title, merged_into FROM sessions').all() as Session[];
+  const titles = sessionTitles(db);
+  const rows = (db.prepare('SELECT key, merged_into FROM sessions').all() as Array<Omit<Session, 'title'>>).map((s) => ({ ...s, title: titles.get(s.key)! }));
   const byKey = new Map(rows.map(s => [s.key, s]));
-  const sources = rows.map(s => ({ session: s, id: shortIdSource(s.key) }));
   function current(key: string) {
     let row = byKey.get(key);
     for (let hop = 0; hop < MAX_MERGE_HOPS && row?.merged_into; hop++) row = byKey.get(row.merged_into);
@@ -38,8 +38,8 @@ function sessionDirectory(db: DatabaseSync) {
     // Prefixes can become ambiguous when another session arrives. Aliases which have
     // merged into the same row still identify one session, as in resolveSession.
     let match: Session | undefined;
-    for (const { session, id } of sources) {
-      if (!id.startsWith(prefix)) continue;
+    for (const session of rows) {
+      if (!isShortIdOf(prefix, session.key)) continue;
       const resolved = current(session.key);
       if (!resolved || (match && match.key !== resolved.key)) return;
       match = resolved;

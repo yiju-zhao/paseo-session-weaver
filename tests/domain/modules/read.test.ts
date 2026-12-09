@@ -171,16 +171,24 @@ test('a project with no template and no items still has a line', () => {
   expect(line(p)).toMatchObject({ tier: 'later', priority: null, template: null, area: null, position: null, sentence: null, next_step: null, updated_at: NOW });
 });
 
-test('when a project has no progress position, Home falls back to the first active Now item without triggering briefing diffs', () => {
+test('when a project has no progress position, Home falls back to the first Now item, labelled, without triggering briefing diffs', () => {
   const p = project('Importer', { priority: 'P1', template: 'build' });
   markOverviewRead(t.db, 'local', now);
+  add(p, 'now_next', 'next', { text: 'Add a downloadable error report.' });
   add(p, 'now_next', 'now', { text: 'Stabilise the nightly importer.' });
-  expect(line(p).position).toBe('Stabilise the nightly importer.');
+  expect(line(p).position).toBe('Now: Stabilise the nightly importer.');
+  expect(homeLines(t.db, now, {}, 'zh').lines[0].position).toBe('正在做：Stabilise the nightly importer.');
   expect(getProjectBoard(t.db, now, p)!.position).toBeNull();
   expect(briefing(t.db, now, {}).items).toEqual([]);
   // Once a progress-module position exists, it wins over Now.
   add(p, 'path', 'outcomes', outcome('Importer ships', 'doing'));
   expect(line(p).position).toBe('0 of 1 outcomes done, working on Importer ships');
+});
+
+test('with Now empty as well, Home falls back to the first Next item, labelled as what comes next', () => {
+  const p = project('Importer', { template: 'build' });
+  add(p, 'now_next', 'next', { text: 'Add a downloadable error report.' });
+  expect(line(p)).toMatchObject({ position: 'Next: Add a downloadable error report.', next_step: 'Add a downloadable error report.' });
 });
 
 test('Focus is P0 and P1, Later is the rest, and closed projects are listed apart, the latest to end first', () => {
@@ -283,6 +291,19 @@ test("a project's board lists its template's modules in order, each list with wh
   expect(nowList.shown[1]).toMatchObject({ locks: [], source_count: 1, created_by: 'ai:curator' });
   expect(nextList).toEqual({ id: 'next', label: 'Next', cap: 5, shown: [], below_line: 0, done: 0, superseded: 0, archived: 0 });
   expect(board.modules[1].slots).toEqual([]);
+});
+
+test('decisions in effect are shown newest first, while the fold below the line still goes by rank', () => {
+  const p = project('Importer', { template: 'build' });
+  const decided = (decision: string, decided_on: string): Record<string, unknown> => ({ decision, reason: 'It holds.', decided_on });
+  for (const [decision, day] of [['B', '2026-03-02'], ['D', '2026-03-04'], ['A', '2026-03-01'], ['E', '2026-03-05'], ['C', '2026-03-03'], ['F', '2026-03-06']]) {
+    add(p, 'decisions', 'decisions', decided(decision, day));
+  }
+  const [list] = getProjectBoard(t.db, now, p)!.modules.find((module) => module.id === 'decisions')!.slots;
+  // F is ranked sixth, past the five shown, so it stays below the line although it is the newest.
+  expect(list.shown.map((item) => item.content.decision)).toEqual(['E', 'D', 'C', 'B', 'A']);
+  expect(list.below_line).toBe(1);
+  expect(getModuleItems(t.db, p, 'decisions')[0].active.map((item) => item.content.decision)).toEqual(['B', 'D', 'A', 'E', 'C', 'F']);
 });
 
 test("a project that never ends reads Healthy when where the others read Done when, over the same stored items", () => {

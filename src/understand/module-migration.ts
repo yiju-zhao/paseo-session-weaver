@@ -4,15 +4,18 @@ import { readLocks } from '../domain/changes.ts';
 import { execute } from '../domain/execute.ts';
 import { MIGRATION_ACTOR } from '../domain/modules/definition.ts';
 import type { ModuleId } from '../domain/modules/definition.ts';
-import { readAreas } from '../domain/modules/ops.ts';
+import { readAreas, sourceTime } from '../domain/modules/ops.ts';
+import { alignedWithBaseline } from '../domain/modules/progress.ts';
+import type { ExperimentContent } from '../domain/modules/progress.ts';
+import { MODULES, TEMPLATES } from '../domain/modules/templates.ts';
 import type { TemplateId } from '../domain/modules/templates.ts';
 import type { DomainDeps } from '../domain/types.ts';
-import { readWorkEvidence } from '../domain/work-evidence.ts';
+import { CURATOR_ACTOR } from './curator-tools.ts';
 import { isPausing } from './llm.ts';
 import type { LlmErrorKind, LlmRunner } from './llm.ts';
-import { runModuleFill } from './module-fill.ts';
+import { gapsOf, oldLedger, runModuleFill } from './module-fill.ts';
 import type { LedgerRecord } from './module-fill.ts';
-import { fillableModules, OPEN_PROJECT, BY_PRIORITY, projectSource, runAreaPick, runChapterRouting, runTemplatePick } from './module-route.ts';
+import { fillableModules, OPEN_PROJECT, BY_PRIORITY, runAreaPick, runChapterRouting, runTemplatePick } from './module-route.ts';
 
 export { MIGRATION_ACTOR };
 
@@ -24,8 +27,6 @@ export { MIGRATION_ACTOR };
 
 /** Of a project's open todos, at most this many become Now / Next items; the rest are archived, where the user can restore them. */
 export const KEPT_TODOS = 8;
-/** Conversation evidence carried over from one old record into an item's sources. */
-const RECORD_SOURCES = 5;
 /** Calls one module may take to work off its chapters before the migration moves on. */
 const MODULE_ROUNDS = 10;
 
@@ -45,24 +46,9 @@ export type MigrationResult = {
   isPaused: boolean;
 };
 
-type Row = { id: string; text: string };
-
 /** Open projects in the order they are migrated: the most important first. */
 export function projectsToMigrate(db: DatabaseSync): string[] {
   return db.prepare(`SELECT p.id FROM projects p WHERE ${OPEN_PROJECT} ORDER BY ${BY_PRIORITY}`).all().map((row) => String(row.id));
-}
-
-/**
- * The old board's rows of one table as material. A record is cited by its row id; what an item then carries as
- * sources is the event that made the row and the conversation evidence its changes were recorded with.
- */
-function records(db: DatabaseSync, projectId: string, kind: LedgerRecord['kind'], table: string, rows: Row[], evidence: Record<string, string[]>): LedgerRecord[] {
-  const made = db.prepare('SELECT min(id) AS id FROM events WHERE entity = ?');
-  return rows.map((row) => {
-    const entity = `${table}:${row.id}`;
-    const { id } = made.get(entity) as { id: number | null };
-    return { address: row.id, kind, text: row.text, sources: [id === null ? projectSource(db, projectId) : `event:${id}`, ...(evidence[entity] ?? []).slice(0, RECORD_SOURCES)] };
-  });
 }
 
 /** An old record as an archived Now / Next item: one line, cut to what the list takes. */
@@ -89,9 +75,7 @@ export async function migrateProject(db: DatabaseSync, deps: DomainDeps, runner:
     if (isPausing(failure.kind)) result.isPaused = true;
   };
 
-  const project = db.prepare('SELECT template, area, locks, summary, why, done_criteria FROM projects WHERE id = ?').get(projectId) as {
-    template: TemplateId | null; area: string | null; locks: string; summary: string | null; why: string | null; done_criteria: string | null;
-  };
+  const project = db.prepare('SELECT template, area, locks FROM projects WHERE id = ?').get(projectId) as { template: TemplateId | null; area: string | null; locks: string };
   const migrationOpts = { ...opts, actor: MIGRATION_ACTOR };
   result.template = project.template;
   if (project.template === null) {
@@ -130,31 +114,27 @@ export async function migrateProject(db: DatabaseSync, deps: DomainDeps, runner:
     remaining = routed.remaining;
   }
 
-  const evidence = readWorkEvidence(db, projectId);
-  const live = (table: string, text: string, where = ''): Row[] =>
-    db.prepare(`SELECT id, ${text} AS text FROM ${table} WHERE project_id = ? AND deleted_at IS NULL ${where} ORDER BY rowid`).all(projectId) as Row[];
-  const briefText = [['简介', project.summary], ['为什么', project.why], ['完成标准', project.done_criteria]].flatMap(([label, text]) => (text?.trim() ? [`${label}：${text}`] : [])).join('；');
-  const brief: LedgerRecord[] = briefText === '' ? [] : [{ address: 'brief', kind: 'brief', text: briefText, sources: [projectSource(db, projectId)] }];
-  const milestones = records(db, projectId, 'milestone', 'milestones', live('milestones', "title || '（' || status || '）'"), evidence);
-  const decisions = records(db, projectId, 'decision', 'decisions', live('decisions', "substr(decided_at, 1, 10) || '：' || text"), evidence);
-  const todos = records(db, projectId, 'todo', 'todos', live('todos', "title || CASE status WHEN 'doing' THEN '（进行中）' ELSE '' END", "AND status <> 'done'"), evidence);
-  const blockers = records(db, projectId, 'blocker', 'blockers', live('blockers', 'text', "AND status = 'open'"), evidence);
+  const { brief, milestone: milestones, decision: decisions, todo: todos, blocker: blockers } = oldLedger(db, projectId);
   const hasPending = db.prepare("SELECT 1 FROM module_fills WHERE project_id = ? AND module = ? AND pending <> '[]'");
-  /** What each module reads from the old board: the brief for Goal, the open todos for Now / Next, the rest only where no chapter was routed. */
+  /**
+   * What each module reads from the old board: the brief for Goal, the open todos for Now / Next, the rest only where
+   * no chapter was routed. Path reads the brief too: a project with no milestones would otherwise give it nothing at all.
+   */
   const ledgerFor = (module: ModuleId): LedgerRecord[] => {
     if (module === 'goal') return brief;
     if (module === 'now_next') return todos;
     if (hasPending.get(projectId, module) !== undefined) return [];
-    if (module === 'path') return milestones;
+    if (module === 'path') return [...brief, ...milestones];
     if (module === 'decisions') return decisions;
     return [...brief, ...milestones, ...decisions];
   };
 
   const kept = new Set<string>();
   for (const module of fillableModules(template)) {
-    let ledger: LedgerRecord[] | null = ledgerFor(module);
+    // The old records are read once; what is left after that is chapters still pending.
+    let ledger: LedgerRecord[] = ledgerFor(module);
     for (let round = 0; round < MODULE_ROUNDS && !result.isPaused; round++) {
-      const filled = await runModuleFill(db, deps, runner, projectId, module, { ...migrationOpts, ...(ledger ? { ledger: { records: ledger, keepTodos: KEPT_TODOS } } : {}) });
+      const filled = await runModuleFill(db, deps, runner, projectId, module, { ...migrationOpts, ledger: { records: ledger, keepTodos: KEPT_TODOS } });
       if (filled.status === 'failed') {
         result.calls += 1;
         failed(`fill ${module}`, filled);
@@ -162,8 +142,7 @@ export async function migrateProject(db: DatabaseSync, deps: DomainDeps, runner:
       }
       if (filled.called) result.calls += 1;
       for (const address of filled.cited) kept.add(address);
-      // The old records are read once; what is left after that is chapters still pending.
-      ledger = null;
+      ledger = [];
       const { pending } = db.prepare('SELECT pending FROM module_fills WHERE project_id = ? AND module = ?').get(projectId, module) as { pending: string };
       if (pending === '[]') break;
     }
@@ -187,4 +166,77 @@ export async function migrateProject(db: DatabaseSync, deps: DomainDeps, runner:
     }
   }
   return result;
+}
+
+// ---- one-time repairs ----------------------------------------------------------------------------------------------
+
+/** Set by the migration that brought these repairs; `runDueRepairs` clears it once they ran. */
+const REPAIRS_DUE = 'module_repairs_due';
+
+/**
+ * Marks due, for one fill each, the modules of open projects that are empty where the page needs them (`gapsOf`): the
+ * progress module that gives the project its position, and Goal without Why or Not doing. That fill reads the
+ * project's latest chapters and old board; one with nothing to read makes no call. Returns how many were marked.
+ */
+export function queueGapFills(db: DatabaseSync, now: Date): number {
+  const projects = db.prepare(`SELECT p.id, p.template FROM projects p WHERE ${OPEN_PROJECT} AND p.template IS NOT NULL ORDER BY ${BY_PRIORITY}`).all() as Array<{ id: string; template: TemplateId }>;
+  const due = db.prepare(
+    `INSERT INTO module_fills (project_id, module, due_since) VALUES (?, ?, ?)
+     ON CONFLICT(project_id, module) DO UPDATE SET due_since = coalesce(due_since, excluded.due_since)`,
+  );
+  let marked = 0;
+  for (const project of projects) {
+    const progress = TEMPLATES[project.template].modules.find((module) => MODULES[module].position !== undefined)!;
+    for (const module of [progress, 'goal' as const].filter((candidate) => gapsOf(db, project.id, candidate).length > 0)) {
+      due.run(project.id, module, now.toISOString());
+      marked += 1;
+    }
+  }
+  return marked;
+}
+
+/**
+ * Brings the runs of Experiments written before the operations aligned them up to what a fill writes now, as the
+ * curator's edits citing each item's own sources: a metric or unit spelled differently from the baseline's takes the
+ * baseline's spelling (see `alignedWithBaseline`), and a run with no date takes the day of its latest chapter or turn
+ * source, when it has one. Returns how many items were edited.
+ */
+export function repairExperimentRuns(db: DatabaseSync, deps: DomainDeps): number {
+  const runs = db
+    .prepare(
+      `SELECT m.id, m.project_id, m.slot, m.content, m.sources, m.locks FROM module_items m JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL
+       WHERE m.module = 'experiments' AND m.state = 'active' AND m.deleted_at IS NULL ORDER BY m.slot <> 'baseline', m.rank, m.seq`,
+    )
+    .all() as Array<{ id: string; project_id: string; slot: string; content: string; sources: string; locks: string }>;
+  const baselines = new Map(runs.filter((run) => run.slot === 'baseline').reverse().map((run) => [run.project_id, JSON.parse(run.content) as ExperimentContent]));
+  let edited = 0;
+  for (const run of runs) {
+    const content = JSON.parse(run.content) as ExperimentContent;
+    const sources = JSON.parse(run.sources) as string[];
+    const baseline = baselines.get(run.project_id);
+    const aligned = run.slot === 'baseline' || baseline === undefined ? content : alignedWithBaseline(content, baseline, readLocks(run));
+    const times = sources.filter((source) => source.startsWith('s:')).flatMap((source) => sourceTime(db, source) ?? []);
+    const ranOn = content.ran_on ?? (times.length > 0 ? new Date(Math.max(...times)).toISOString().slice(0, 10) : null);
+    const patch = {
+      ...(aligned.metric !== content.metric ? { metric: aligned.metric } : {}),
+      ...(aligned.unit !== content.unit ? { unit: aligned.unit } : {}),
+      ...(ranOn !== content.ran_on ? { ran_on: ranOn } : {}),
+    };
+    if (Object.keys(patch).length === 0) continue;
+    const applied = execute(db, deps, {
+      op: 'edit_module_item', args: { project: run.project_id, id: run.id, content: patch }, actor: CURATOR_ACTOR,
+      reason: '与基线对齐指标写法，补上实验日期（取自所引章节或回合的时间）', evidence: sources,
+    });
+    // An edit the operations refuse (a field the user set) leaves the run as it is.
+    if (applied.status === 'applied') edited += 1;
+  }
+  return edited;
+}
+
+/** Runs the repairs above once, when the migration that brought them left them due. */
+export function runDueRepairs(db: DatabaseSync, deps: DomainDeps): { gaps: number; runs: number } | null {
+  if (db.prepare('SELECT 1 FROM settings WHERE key = ?').get(REPAIRS_DUE) === undefined) return null;
+  const repaired = { gaps: queueGapFills(db, deps.now()), runs: repairExperimentRuns(db, deps) };
+  db.prepare('DELETE FROM settings WHERE key = ?').run(REPAIRS_DUE);
+  return repaired;
 }

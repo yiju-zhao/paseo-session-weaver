@@ -43,6 +43,15 @@ test('the overview shows the current turn and its initiating message for a runni
   expect(readOverview(center.db, center.now, 'reader').running).toMatchObject([{ address: 's:abcd1234', turn: 2, user: 'request 1' }]);
 });
 
+test('a plugin provider session is addressed by its own session id, and by the handle an older address carries', async () => {
+  const handle = 'plugin:{"version":1,"data":{"sessionId":"5e2d81c0-aaaa-4bbb-8ccc-000000000001"}}';
+  await writer.snapshot([agent('agent', { native_id: short, native_id_origin: 'runtime' }), agent('gravity', { provider: 'antigravity', native_id: handle, native_id_origin: 'runtime' })]);
+  const end = { epoch: 'epoch-1', seq: 1 };
+  expect((await writer.batch(writer.batchBody('gravity', null, end, questions(1)))).status).toBe(200);
+  expect(readTurn(center.db, '5e2d81c0', 1).address).toBe('s:5e2d81c0#1');
+  expect(readTurn(center.db, 'plugin:{"version":1,"data":{"sessionId":"5e', 1).address).toBe('s:5e2d81c0#1');
+});
+
 test('the overview identifies a source with an expired heartbeat', () => {
   center.advance(3600_000);
   expect(readOverview(center.db, center.now, 'reader').sources[0].state).toBe('offline');
@@ -216,7 +225,7 @@ test('An upstream timeout reports the retained tool summary.', async () => {
   await deliver([tool]);
   center.db.exec("UPDATE source_events SET meta=json_set(meta, '$.detail_cleared_at', 'fixture', '$.input_preview', 'build')");
   const { explicitItem } = await import('../../src/context/upstream.ts');
-  const result = await explicitItem(center.db, short, 1, 1, 0, async () => new Promise(() => {}), AbortSignal.timeout(10));
+  const result = await explicitItem(center.db, short, 1, 1, 0, async () => new Promise(() => {}), { signal: AbortSignal.timeout(10) });
   expect(result.text).toContain('读取超时');
   expect(result.text).toContain('build');
 });

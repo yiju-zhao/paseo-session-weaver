@@ -16,6 +16,7 @@ import {
   normalizeChapterTag,
   onlineHosts,
   pickSessionMap,
+  pickUntitledMaps,
   purgeOfflineHostData,
   queueMapBackfill,
   readMapLanguage,
@@ -37,6 +38,7 @@ import { MIN_DIGEST_CHARS, nextWindow, runDigest } from '../../src/understand/di
 import type { LlmCall, LlmResult, LlmRunner } from '../../src/understand/llm.ts';
 import { DEBOUNCE_MS, Scheduler } from '../../src/understand/scheduler.ts';
 import type { DomainDeps } from '../../src/domain/types.ts';
+import { sessionTitles } from '../../src/server/sessions-repo.ts';
 import { agent, event, PaseoWriter, startCenter } from '../helpers/center.ts';
 import type { Center } from '../helpers/center.ts';
 
@@ -96,7 +98,7 @@ const chapter = (first: number, last: number, over: Partial<MapDraft['chapters']
   ...over,
 });
 const draftOf = (chapters: MapDraft['chapters'], last = chapters.at(-1)!.last_turn): MapDraft => ({
-  header: { goal: says('Ship the feature.', 1), state: says(`Reached turn ${last}.`, last), next: null },
+  header: { title: 'Ship the feature', goal: says('Ship the feature.', 1), state: says(`Reached turn ${last}.`, last), next: null },
   chapters,
 });
 
@@ -123,6 +125,68 @@ const next = () => {
   const slice = mapSlice(center.db, key)!;
   return { slice, prompt: buildMapPrompt(center.db, key, slice).prompt };
 };
+
+describe("the session's title", () => {
+  test('is written with the header and shown instead of the first message Paseo titled the session with', async () => {
+    await writer.snapshot([agent('a', { native_id: SHORT, native_id_origin: 'runtime', raw_status: 'idle', status: 'idle', title: 'request 1' })]);
+    await turnsThrough(3);
+    due();
+    expect(map().title).toBe('request 1');
+    const { calls } = await update(draftOf([chapter(1, 3)]));
+    expect(calls[0].system).toContain('title 是这个会话的简短标题');
+    expect(map().title).toBe('Ship the feature');
+    await turnsThrough(4);
+    due();
+    expect(next().prompt).toContain('{"title":"Ship the feature","goal"');
+  });
+
+  test('set by the user in Paseo wins over the one written with the map', async () => {
+    await turnsThrough(3);
+    due();
+    await update(draftOf([chapter(1, 3)]));
+    expect(map().title).toBe('map me');
+  });
+});
+
+describe("a session's title before its map has one", () => {
+  const OPENING = 'Take over agent 0f1e2d3c-4b5a-4968-8776-655443322110 and continue the importer work from where it stopped';
+
+  test('is the start of its first message without the ids in it, cut to the length of a title', async () => {
+    await writer.snapshot([agent('a', { native_id: SHORT, native_id_origin: 'runtime', title: OPENING })]);
+    const batch = await writer.batch(writer.batchBody('a', null, { epoch: 'epoch-1', seq: 2 }, [
+      event('u:1', 1, { kind: 'user', turn_id: 'turn-1', text: OPENING }), event('a:1', 2, { turn_id: 'turn-1', text: 'On it.' }),
+    ]));
+    key = String(batch.json.session_key);
+    expect(map().title).toBe('Take over agent and continue the importer work…');
+    expect(sessionTitles(center.db).get(key)).toBe('Take over agent and continue the importer work…');
+  });
+
+  test('is backfilled for maps written before they carried one, a batch per call, held to the same rules', async () => {
+    await writer.snapshot([agent('a', { native_id: SHORT, native_id_origin: 'runtime', title: 'request 1' })]);
+    await turnsThrough(3);
+    due();
+    await update(draftOf([chapter(1, 3)]));
+    center.db.prepare('UPDATE session_maps SET title = NULL').run();
+    expect(pickUntitledMaps(center.db)).toEqual([key]);
+
+    const replies: string[] = [];
+    const calls: LlmCall[] = [];
+    const runner: LlmRunner = async (call) => {
+      calls.push(call);
+      const submit = call.tools![0].handler;
+      replies.push((await submit({ titles: [{ session: 's:abcd1234', title: 'Agent 0f1e2d3c-4b5a-4968-8776-655443322110' }] })).text);
+      replies.push((await submit({ titles: [{ session: 's:abcd1234', title: 'Ship the importer' }] })).text);
+      return SUCCESS;
+    };
+    const scheduler = new Scheduler(center.db, deps, runner, { digest: MODEL, curate: MODEL });
+    expect(await scheduler.tick()).toBe('mapped');
+    expect(replies).toEqual([expect.stringContaining('s:abcd1234 的标题 里有 UUID 或哈希'), '已接受。']);
+    expect(calls[0]).toMatchObject({ role: 'digest', model: MODEL, keepsSourceLanguage: true });
+    expect(calls[0].prompt).toContain('<session address="s:abcd1234">\n目标：Ship the feature.\n状态：Reached turn 3.\n章节：Chapter 1 to 3\n</session>');
+    expect(map().title).toBe('Ship the importer');
+    expect(pickUntitledMaps(center.db)).toEqual([]);
+  });
+});
 
 describe('one update', () => {
   test('writes the header and chapters, and only the last chapter stays open', async () => {
@@ -390,8 +454,16 @@ describe('caps and sources are checked in code', () => {
   test('a statement without a source, or citing a turn that does not exist, is not written', () => {
     expect(violations({ asked: says('The user asked for it.') })).toEqual([expect.stringContaining('asked 没有出处')]);
     expect(violations({ outcome: says('It ended.', 7) })).toEqual([expect.stringContaining('outcome 引用的回合 7 不在回合 1–6 之内')]);
-    const header = { goal: says('Ship it.'), state: says('Done.', 12), next: null };
+    const header = { title: 'Ship it', goal: says('Ship it.'), state: says('Done.', 12), next: null };
     expect(violations({}, header)).toEqual([expect.stringContaining('header.goal 没有出处'), expect.stringContaining('header.state 引用的回合 12')]);
+  });
+
+  test("the session's title is short, on one line, and names no id", () => {
+    const titled = (title: string) => violations({}, { ...draftOf([chapter(1, 6)]).header, title });
+    expect(titled('接手迁移任务并补齐测试')).toEqual([]);
+    expect(titled('Hand over the importer work to the next agent today')).toEqual([expect.stringContaining('header.title 太长')]);
+    expect(titled('接手 agent 0f1e2d3c-4b5a-4968-8776-655443322110')).toEqual([expect.stringContaining('header.title 里有 UUID 或哈希')]);
+    expect(titled('  ')).toEqual(['header.title 是空的']);
   });
 
   test('where turn numbers are missing, the next chapter starts at the next turn there is', () => {

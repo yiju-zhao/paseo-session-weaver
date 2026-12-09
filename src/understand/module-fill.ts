@@ -7,10 +7,11 @@ import { foldLine } from '../domain/modules/definition.ts';
 import type { ModuleDefinition, ModuleId, SlotDefinition } from '../domain/modules/definition.ts';
 import { getModuleItems, ITEM_COLUMNS, itemsByList } from '../domain/modules/read.ts';
 import type { ItemRow } from '../domain/modules/read.ts';
-import { MODULES, modulesOf, positionOf, slotLabel, TEMPLATES } from '../domain/modules/templates.ts';
+import { MODULES, modulesOf, positionOf, slotLabel, slotOf, TEMPLATES } from '../domain/modules/templates.ts';
 import type { TemplateId } from '../domain/modules/templates.ts';
 import type { OpName } from '../domain/ops.ts';
 import type { Actor, DomainDeps } from '../domain/types.ts';
+import { readWorkEvidence } from '../domain/work-evidence.ts';
 import { sessionTools } from '../mcp/context-tools.ts';
 import { defineTool } from '../mcp/define-tool.ts';
 import { transaction } from '../server/db.ts';
@@ -39,6 +40,35 @@ export const FILL_MAX_TURNS = 30;
  * record and the conversation evidence it rested on.
  */
 export type LedgerRecord = { address: string; kind: 'brief' | 'milestone' | 'decision' | 'todo' | 'blocker'; text: string; sources: string[] };
+
+/** Conversation evidence carried over from one old record into an item's sources. */
+const RECORD_SOURCES = 5;
+
+/**
+ * The old board of a project as material: the brief, and the live milestones, decisions, open todos and open blockers.
+ * A record is cited by its row id; what an item then carries as sources is the event that made the row and the
+ * conversation evidence its changes were recorded with.
+ */
+export function oldLedger(db: DatabaseSync, projectId: string): Record<LedgerRecord['kind'], LedgerRecord[]> {
+  const evidence = readWorkEvidence(db, projectId);
+  const made = db.prepare('SELECT min(id) AS id FROM events WHERE entity = ?');
+  const live = (kind: LedgerRecord['kind'], table: string, text: string, where = ''): LedgerRecord[] =>
+    (db.prepare(`SELECT id, ${text} AS text FROM ${table} WHERE project_id = ? AND deleted_at IS NULL ${where} ORDER BY rowid`).all(projectId) as Array<{ id: string; text: string }>)
+      .map((row) => {
+        const entity = `${table}:${row.id}`;
+        const { id } = made.get(entity) as { id: number | null };
+        return { address: row.id, kind, text: row.text, sources: [id === null ? projectSource(db, projectId) : `event:${id}`, ...(evidence[entity] ?? []).slice(0, RECORD_SOURCES)] };
+      });
+  const project = db.prepare('SELECT summary, why, done_criteria FROM projects WHERE id = ?').get(projectId) as { summary: string | null; why: string | null; done_criteria: string | null };
+  const brief = [['简介', project.summary], ['为什么', project.why], ['完成标准', project.done_criteria]].flatMap(([label, text]) => (text?.trim() ? [`${label}：${text}`] : [])).join('；');
+  return {
+    brief: brief === '' ? [] : [{ address: 'brief', kind: 'brief', text: brief, sources: [projectSource(db, projectId)] }],
+    milestone: live('milestone', 'milestones', "title || '（' || status || '）'"),
+    decision: live('decision', 'decisions', "substr(decided_at, 1, 10) || '：' || text"),
+    todo: live('todo', 'todos', "title || CASE status WHEN 'doing' THEN '（进行中）' ELSE '' END", "AND status <> 'done'"),
+    blocker: live('blocker', 'blockers', 'text', "AND status = 'open'"),
+  };
+}
 
 export type FillOptions = {
   model: string;
@@ -73,6 +103,11 @@ const SYSTEM_PROMPT = [
 
 const STATUS_NOTE = '这一次维护的是 Status 模块的那一句话：根据项目其他模块现在的内容，用一句话说清项目此刻的状态。它只有一条，已经有了就修改它。sources 引用你依据的那些 <item> 的 sources。';
 const LEDGER_NOTE = '材料里的 <record> 来自旧看板，可能已经过时或互相重复：只搬仍然成立、值得留在这个模块里的，合并说的是同一件事的，其余不要搬。与 <chapter> 矛盾时以章节为准。';
+/** Goal's lists that are often left empty though the material says them, with what to look for. */
+const GOAL_GAP_HINTS: Record<string, string> = {
+  why: 'Why：用户说明过的做这个项目的原因或动机（旧简介里的「为什么」、章节里用户讲的来由）',
+  non_goals: 'Not doing：用户明确说不做、不要、先不管或排除在外的范围',
+};
 
 type JsonField = { type?: string; enum?: string[]; format?: string; maxLength?: number; maxItems?: number; items?: JsonField; anyOf?: JsonField[]; default?: unknown; description?: string };
 
@@ -104,7 +139,58 @@ function slotRules(module: ModuleDefinition, slot: SlotDefinition, template: Tem
   ];
 }
 
-type Material = { chapters: ReadChapter[]; records: LedgerRecord[]; items: Array<{ module: ModuleId; slot: string; content: Record<string, unknown>; sources: string[] }> };
+/** `gaps`: the lists of the module the material was widened for (see `gapsOf`). */
+type Material = {
+  chapters: ReadChapter[];
+  records: LedgerRecord[];
+  items: Array<{ module: ModuleId; slot: string; content: Record<string, unknown>; sources: string[] }>;
+  gaps: string[];
+};
+
+/**
+ * The lists of `module` that are empty where the page needs them: every list of a progress module that holds nothing
+ * at all, and Goal's Why and Not doing. Routing hands a module only the chapters that bear on it as they come, so what
+ * an earlier fill found no source for would never be looked for again: a fill of a module with gaps also reads the
+ * project's latest chapters and its old board.
+ */
+export function gapsOf(db: DatabaseSync, projectId: string, module: ModuleId): string[] {
+  const empty = getModuleItems(db, projectId, module).filter((list) => list.active.length === 0).map((list) => list.id);
+  if (MODULES[module].position !== undefined) return empty.length === MODULES[module].slots.length ? empty : [];
+  return module === 'goal' ? empty.filter((list) => list in GOAL_GAP_HINTS) : [];
+}
+
+/** The project's latest chapters besides `taken`, at most `limit`, oldest first: what a fill of a module with gaps reads. */
+function latestChapters(db: DatabaseSync, projectId: string, taken: ChapterRef[], limit: number): ChapterRef[] {
+  const chapters = db
+    .prepare(
+      `SELECT c.session_key, c.position FROM session_chapters c
+       JOIN contributions l ON l.session_key = c.session_key AND l.deleted_at IS NULL AND l.project_id = ?
+       JOIN sessions s ON s.key = c.session_key AND coalesce(s.ignored, 0) = 0
+       ORDER BY (SELECT coalesce(t.ts_end, t.ts_start) FROM turns t WHERE t.session_key = c.session_key AND t.n = c.turn_end) DESC, c.session_key, c.position DESC`,
+    )
+    .all(projectId) as ChapterRef[];
+  return chapters.filter((chapter) => !taken.some((held) => held.session_key === chapter.session_key && held.position === chapter.position)).slice(0, limit).reverse();
+}
+
+/**
+ * What a fill of a module with gaps reads from the old board: the brief, and for a progress module also the milestones,
+ * decisions and the items set aside unfinished (the old todos and blockers the migration archived).
+ */
+function gapRecords(db: DatabaseSync, projectId: string, module: ModuleId): LedgerRecord[] {
+  const ledger = oldLedger(db, projectId);
+  if (module === 'goal') return ledger.brief;
+  const archived = db
+    .prepare("SELECT id, module, slot, content, sources FROM module_items WHERE project_id = ? AND state = 'archived' AND deleted_at IS NULL ORDER BY rowid")
+    .all(projectId) as Array<{ id: string; module: ModuleId; slot: string; content: string; sources: string }>;
+  return [
+    ...ledger.brief, ...ledger.milestone, ...ledger.decision,
+    ...archived.map((item): LedgerRecord => {
+      const sources = JSON.parse(item.sources) as string[];
+      const text = String((JSON.parse(item.content) as Record<string, unknown>)[slotOf(item.module, item.slot)!.headline]);
+      return { address: item.id, kind: 'todo', text, sources: sources.length > 0 ? sources : [projectSource(db, projectId)] };
+    }),
+  ];
+}
 
 /**
  * The prompt for one fill of `module`: the project in a line, the module's definition, its items now (with the fold
@@ -151,7 +237,11 @@ export function buildFillPrompt(db: DatabaseSync, now: Date, projectId: string, 
     ...material.chapters.map(chapterBlock),
     ...material.items.map((item) => `<item module="${item.module}" list="${item.slot}" sources="${item.sources.join(' ')}">${clean(JSON.stringify(item.content))}</item>`),
   ].join('\n');
-  const notes = [...(module === 'status' ? [STATUS_NOTE] : []), ...(material.records.length > 0 ? [LEDGER_NOTE] : [])];
+  const gapNote = material.gaps.length === 0 ? [] : [
+    `这个模块的 ${material.gaps.map((id) => definition.slots.find((slot) => slot.id === id)!.label).join('、')} 还是空的。材料里另附了项目最近的章节和旧看板的记录，专门在里面找能写进去的内容：有出处明确支持的才写，并引用那一处；找不到就留空，不要推测，也不要凑。`,
+    ...material.gaps.flatMap((id) => (GOAL_GAP_HINTS[id] ? [`- ${GOAL_GAP_HINTS[id]}`] : [])),
+  ];
+  const notes = [...(module === 'status' ? [STATUS_NOTE] : []), ...(material.records.length > 0 ? [LEDGER_NOTE] : []), ...gapNote];
   return { system: [SYSTEM_PROMPT, ...notes].join('\n'), prompt };
 }
 
@@ -317,8 +407,11 @@ export async function runModuleFill(db: DatabaseSync, deps: DomainDeps, runner: 
     });
   };
 
-  const records = opts.ledger?.records ?? [];
-  const material: Material = { chapters: loadChapters(db, now, taken), records, items: [] };
+  // The migration hands over the old board itself; otherwise a module with gaps reads it, and the latest chapters.
+  const gaps = opts.ledger === undefined && module !== 'status' ? gapsOf(db, projectId, module) : [];
+  const widened = gaps.length > 0 ? latestChapters(db, projectId, taken, FILL_CHAPTERS - taken.length) : [];
+  const records = opts.ledger?.records ?? (gaps.length > 0 ? gapRecords(db, projectId, module) : []);
+  const material: Material = { chapters: loadChapters(db, now, [...taken, ...widened]), records, items: [], gaps };
   if (module === 'status') {
     const itemsOf = itemsByList(db.prepare(`SELECT ${ITEM_COLUMNS} FROM module_items WHERE project_id = ?`).all(projectId) as ItemRow[]);
     // What the user wrote needs no source; a sentence resting on it cites the project's own record instead.
@@ -329,7 +422,7 @@ export async function runModuleFill(db: DatabaseSync, deps: DomainDeps, runner: 
         foldLine(slot, itemsOf(other, slot.id).filter((item) => item.state === 'active')).shown
           .map((item) => ({ module: other, slot: slot.id, content: item.content, sources: item.sources.length > 0 ? item.sources : ofProject }))));
   }
-  // A module that left the project's template, or one with nothing new to read, needs no call.
+  // A module that left the project's template, or one with nothing to read, needs no call.
   if (!modulesOf(template).includes(module) || material.chapters.length + material.records.length + material.items.length === 0) {
     settle(0);
     return { status: 'filled', applied: 0, rejected: 0, cited: [], called: false };

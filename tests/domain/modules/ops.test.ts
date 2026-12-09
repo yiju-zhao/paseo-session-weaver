@@ -646,6 +646,28 @@ test('an experiment run records its run date when known and defaults it to null'
   })).toMatchObject({ status: 'rejected', code: 'invalid' });
 });
 
+test("an AI's run that spells the baseline's metric or unit another way takes the baseline's spelling", () => {
+  const p = project('research');
+  const run = (slot: string, metric: string, unit: string | null): Record<string, unknown> =>
+    ({ project: p, module: 'experiments', slot, content: { change: `A run of ${metric} in ${unit}.`, metric, value: 70, unit, conclusion: 'It ran.' } });
+  t.user('add_module_item', run('baseline', 'Dev 验收通过率', '%'));
+  // Width, case, spacing and punctuation aside, these are the baseline's own words.
+  const alike = t.ai('add_module_item', run('recent', 'ｄｅｖ验收-通过率', '％'));
+  expect(stored(alike.id)).toMatchObject({ metric: 'Dev 验收通过率', unit: '%' });
+  // Another measure, or the same measure in another unit, is kept as written: there is nothing to compare.
+  const other = t.ai('add_module_item', run('recent', 'Dev 验收失败率', '%'));
+  expect(stored(other.id)).toMatchObject({ metric: 'Dev 验收失败率' });
+  const seconds = t.ai('add_module_item', run('best', 'dev 验收通过率', 'pp'));
+  expect(stored(seconds.id)).toMatchObject({ metric: 'Dev 验收通过率', unit: 'pp' });
+  // An edit is aligned the same way, but a field the user set stays theirs, and the user's own writes are taken as given.
+  expect(t.ai('edit_module_item', { project: p, id: other.id, content: { metric: 'dev 验收通过率 ' } })).toMatchObject({ status: 'applied' });
+  expect(stored(other.id)).toMatchObject({ metric: 'Dev 验收通过率' });
+  t.user('edit_module_item', { project: p, id: alike.id, content: { metric: 'dev-验收通过率' } });
+  expect(stored(alike.id)).toMatchObject({ metric: 'dev-验收通过率' });
+  expect(t.ai('edit_module_item', { project: p, id: alike.id, content: { value: 71 } })).toMatchObject({ status: 'applied' });
+  expect(stored(alike.id)).toMatchObject({ metric: 'dev-验收通过率', value: 71 });
+});
+
 test('the list of areas rejects a repeat, and cannot drop an area that still has projects', () => {
   const p = project();
   writeAreas(t.db, ['公司', '个人'], new Date(NOW));

@@ -4,8 +4,8 @@ import type { DomainDeps } from '../domain/types.ts';
 import type { SessionRow } from '../server/sessions-repo.ts';
 import { sessionEffectiveStatus } from '../server/sources-repo.ts';
 import {
-  closeEndedChapters, isHostWeavingPaused, MAP_MAX_FAILURES, normalizeHostKey, pickSessionMap,
-  readPausedWeavingHosts, requestSessionMapNow, runSessionMap,
+  closeEndedChapters, isHostWeavingPaused, MAP_MAX_FAILURES, normalizeHostKey, pickSessionMap, pickUntitledMaps,
+  readPausedWeavingHosts, requestSessionMapNow, runSessionMap, runTitleBackfill,
 } from './chapters.ts';
 import { pickCurateBatch, runCurate } from './curate.ts';
 import { MIN_DIGEST_CHARS, nextWindow, runDigest, skipWindow } from './digest.ts';
@@ -17,6 +17,7 @@ import type { ProjectReview } from './project-review.ts';
 import { markStageReviewed, pickRestageBatch, runRestage } from './restage.ts';
 import { llmDecider, pickTriage, runTriage } from './decider.ts';
 import { pickFills, runModuleFill } from './module-fill.ts';
+import { runDueRepairs } from './module-migration.ts';
 import { pickAreaProjects, pickRoutingProjects, pickTemplateProjects, runAreaPick, runChapterRouting, runTemplatePick } from './module-route.ts';
 import type { Decider } from './decider.ts';
 import type { SchedulerStatus } from './status.ts';
@@ -46,6 +47,8 @@ export const BACKOFF_MAX_MS = 1800000;
 /** Consecutive failures after which a session cools down, or a curate batch is given up. */
 export const MAX_SESSION_FAILURES = 3;
 export const SESSION_COOLDOWN_MS = 3600000;
+/** What the failures and cooldown of the backfill of map titles are counted under. */
+const TITLES_KEY = 'map_titles';
 /** Cooldowns the same window may cause at its full size; after that each further one halves the session's window. */
 export const STALL_GRACE_CYCLES = 2;
 
@@ -418,8 +421,10 @@ export class Scheduler {
     if (this.timer !== null) queueMicrotask(() => void this.tick());
   }
 
+  /** Starts ticking; first, while it keeps the modules, the one-time repairs a migration left due (they make no call). */
   start(): void {
     if (this.timer !== null) return;
+    if (this.fillModules) runDueRepairs(this.db, this.deps);
     this.timer = setInterval(() => void this.tick(), TICK_MS);
   }
 
@@ -657,6 +662,9 @@ export class Scheduler {
     if (queuedMap !== null) return this.sessionMap(now, queuedMap);
     this.manualWeaveRequested = false;
 
+    const untitled = this.cooling(TITLES_KEY, now) ? [] : pickUntitledMaps(this.db);
+    if (untitled.length > 0) return this.titleBackfill(now, untitled);
+
     const backfill = this.pickBackfill(now);
     if (backfill !== null) return this.digest(now, backfill);
 
@@ -724,6 +732,26 @@ export class Scheduler {
     const message = `会话概要更新失败（${key}，${outcome.kind}）：${outcome.message}；连续 ${MAP_MAX_FAILURES} 次失败后等它的下一份摘要再试`;
     this.lastMapError = message;
     this.setLastError(message, { kind: 'digest', key });
+    return 'skipped';
+  }
+
+  /** Titles maps written before maps carried one; failures cool the backfill down as they do a session's turn headers. */
+  private async titleBackfill(now: number, keys: string[]): Promise<TickResult> {
+    this.running = 'digest';
+    const outcome = await runTitleBackfill(this.db, this.deps, this.runner, keys, { model: this.modelsOf().digest });
+    if (outcome.status === 'titled') {
+      this.backoffMs = BACKOFF_START_MS;
+      this.sessionFailures.delete(TITLES_KEY);
+      return 'mapped';
+    }
+    if (isPausing(outcome.kind)) return this.pause(now, outcome.kind);
+    const failures = (this.sessionFailures.get(TITLES_KEY) ?? 0) + 1;
+    this.setLastError(`会话标题补写失败（${outcome.kind}）：${outcome.message}`, null);
+    if (failures < MAX_SESSION_FAILURES) this.sessionFailures.set(TITLES_KEY, failures);
+    else {
+      this.sessionFailures.delete(TITLES_KEY);
+      this.cooldownUntil.set(TITLES_KEY, now + SESSION_COOLDOWN_MS);
+    }
     return 'skipped';
   }
 

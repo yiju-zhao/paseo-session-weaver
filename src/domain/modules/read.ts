@@ -241,7 +241,10 @@ export type BoardSlot = {
   id: string;
   label: string;
   cap: number;
-  /** The active items above the line, in rank order: the first `cap` that are not settled, and every settled one. */
+  /**
+   * The active items above the line: the first `cap` in rank order that are not settled, and every settled one; shown
+   * in rank order, or newest first by the list's `newestFirst` date.
+   */
   shown: BoardItem[];
   /** Active items below the line: those not settled past the first `cap`. */
   below_line: number;
@@ -329,6 +332,8 @@ export function getProjectBoard(db: DatabaseSync, now: Date, id: string, languag
         slots: module.slots.map((slot) => {
           const items = itemsOf(moduleId, slot.id);
           const { shown, below } = foldLine(slot, items.filter((item) => item.state === 'active'));
+          const field = slot.newestFirst;
+          if (field !== undefined) shown.sort((a, b) => compareText(String(b.content[field]), String(a.content[field])));
           return {
             id: slot.id,
             label: slotLabel(slot, project.template),

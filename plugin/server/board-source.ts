@@ -46,7 +46,8 @@ function readWorkItem(db: DatabaseSync, ref: string, { table, kind }: typeof wor
 }
 
 function readConversationEvidence(db: DatabaseSync, now: Date, ref: string, base: string) {
-  const source = getEvidence(db, now, ref.startsWith('s:') ? ref : base);
+  // The plugin's screens are in English, so is what a turn says in place of an original the center does not hold.
+  const source = getEvidence(db, now, ref.startsWith('s:') ? ref : base, 'en');
   const lines = /#L([1-9]\d*)(?:-L([1-9]\d*))?$/.exec(ref);
   if (source?.kind !== 'chunk' || !lines) return source;
   // A valid citation can refer to a line beyond the standard 4,000-character preview.

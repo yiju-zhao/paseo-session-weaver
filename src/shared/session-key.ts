@@ -58,11 +58,29 @@ export function parseSessionKey(key: string): ParsedSessionKey {
   return { kind: 'pending', machine: rest.slice(0, sep2), terminalId: rest.slice(sep2 + 1) };
 }
 
-/** What a key's short id is cut from: the native id, the herdr terminal id, or the Paseo agent id. */
+/**
+ * Paseo's id for a session of a plugin provider (Antigravity) is its persistence as JSON, `plugin:{"version":1,"data":
+ * {"sessionId":"<id>"}}`, the same for every session up to the provider's own id, which is what a short id is cut from.
+ */
+const PLUGIN_HANDLE = /^plugin:\{.*?"sessionId":"([^"]+)".*\}/;
+
+/**
+ * What a key's short id is cut from: the native id (a plugin provider's own session id rather than Paseo's handle for
+ * it, keeping a cross-machine suffix), the herdr terminal id, or the Paseo agent id.
+ */
 export function shortIdSource(key: string): string {
   const parsed = parseSessionKey(key);
-  if (parsed.kind === 'native') return parsed.nativeId;
+  if (parsed.kind === 'native') return parsed.nativeId.replace(PLUGIN_HANDLE, '$1');
   return parsed.kind === 'pending' ? parsed.terminalId : parsed.agentId;
+}
+
+/**
+ * Whether `shortId` names the session `key`: it starts what the key's short id is cut from, or, in an address stored
+ * while a plugin provider's short id was still cut from Paseo's whole handle, it starts the handle.
+ */
+export function isShortIdOf(shortId: string, key: string): boolean {
+  const parsed = parseSessionKey(key);
+  return shortIdSource(key).startsWith(shortId) || (parsed.kind === 'native' && parsed.nativeId.startsWith(shortId));
 }
 
 /**

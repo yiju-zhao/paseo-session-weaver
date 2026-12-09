@@ -777,6 +777,10 @@ CREATE TRIGGER index_turn_items_insert AFTER INSERT ON turn_items BEGIN INSERT I
    );`,
   // Session-scoped workstream/topic tag per Session Map chapter (nullable for historical maps written before tags).
   `ALTER TABLE session_chapters ADD COLUMN tag TEXT;`,
+  // A session's short display title, written with its map's header (understand/chapters.ts); null until then. The
+  // settings row leaves the one-time module repairs due (understand/module-migration.ts `runDueRepairs`).
+  `ALTER TABLE session_maps ADD COLUMN title TEXT;
+   INSERT INTO settings (key, value, updated_at) VALUES ('module_repairs_due', 'true', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));`,
 ];
 
 /** Opens (creating if needed) the central database in WAL mode and applies pending migrations. */

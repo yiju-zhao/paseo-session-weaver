@@ -57,6 +57,16 @@ function TextList({ card, id, isFirst = false }: { card: Card; id: string; isFir
   return <View><ListHeading isFirst={isFirst}>{list.label}</ListHeading><ItemList list={list} row={textRow} /></View>;
 }
 
+/**
+ * A list that says nothing while it is empty but offers its "+ Add": Goal's Why and Not doing, which most projects'
+ * conversations never state, so an empty one is no gap worth a line.
+ */
+function QuietList({ card, id, addLabel }: { card: Card; id: string; addLabel: string }): ReactElement {
+  const list = listOf(card, id);
+  const isEmpty = list.shown.length === 0 && list.below_line === 0;
+  return <View>{!isEmpty && <ListHeading>{list.label}</ListHeading>}<ItemList list={list} row={textRow} empty={null} addLabel={addLabel} /></View>;
+}
+
 /** Cells side by side on a desktop (options, stages), one under the other when narrow. */
 function useCells(gap: number): { wrap(rows: ReactNode[]): ReactNode; cell: ViewStyle | undefined } {
   const isNarrow = useLayout() !== 'desktop';
@@ -95,8 +105,8 @@ function Goal({ card }: { card: Card }): ReactElement {
     {detailsOpen && (
       <View style={{ gap: 6, paddingTop: 2 }}>
         <TextList card={card} id="done_criteria" isFirst />
-        <TextList card={card} id="non_goals" />
-        <TextList card={card} id="why" />
+        <QuietList card={card} id="non_goals" addLabel="Add what is not being done" />
+        <QuietList card={card} id="why" addLabel="Add why" />
       </View>
     )}
   </View>;

@@ -22,7 +22,7 @@ export type HomeLine = {
   template: TemplateId | null;
   area: string | null;
   health: Health;
-  /** Where it stands, from the progress module of its template. */
+  /** Where it stands, from the progress module of its template; while that is empty, the first Now or else Next item, labelled. */
   position: string | null;
   /** The sentence of its Status module. */
   sentence: string | null;
@@ -61,7 +61,7 @@ export type HomeLines = {
 };
 
 type ClosedStage = 'done' | 'abandoned' | 'merged';
-/** `ended_at`: when a closed project's own event closed it. `progressPosition`: from the progress module alone (no Now fallback), for briefing diffs. */
+/** `ended_at`: when a closed project's own event closed it. `progressPosition`: from the progress module alone (no Now / Next fallback), for briefing diffs. */
 type Surveyed = { line: HomeLine; progressPosition: string | null; isClosed: boolean; ended_at: string | null; rows: ItemRow[]; waiting: SessionSummary['waiting'] };
 
 const HEALTH_ORDER: Record<Health, number> = { needs_you: 0, moving: 1, quiet: 2 };
@@ -69,6 +69,9 @@ const HEALTH_ORDER: Record<Health, number> = { needs_you: 0, moving: 1, quiet: 2
 function priorityRank(priority: Priority | null): number {
   return priority === null ? PRIORITIES.length : PRIORITIES.indexOf(priority);
 }
+
+/** How a line labels the Now or Next item it shows while the progress module is still empty. */
+const STAND_IN: Record<Language, { now: string; next: string }> = { en: { now: 'Now: ', next: 'Next: ' }, zh: { now: '正在做：', next: '下一步：' } };
 
 /** Every live project of the area (all areas without one) with what its line and the briefing are built from. */
 function survey(db: DatabaseSync, now: Date, area: string | undefined, language: Language): { projects: Surveyed[]; unlinked: SessionSummary } {
@@ -98,6 +101,7 @@ function survey(db: DatabaseSync, now: Date, area: string | undefined, language:
       const firstActive = (module: 'status' | 'now_next', slot: string): string | null =>
         (itemsOf(module, slot) as ModuleItem<LineContent>[]).find((item) => item.state === 'active')?.content.text ?? null;
       const progressPosition = positionOf(project.template, itemsOf, now, language);
+      const [current, next] = [firstActive('now_next', 'now'), firstActive('now_next', 'next')];
       return {
         line: {
           project_id: project.id,
@@ -108,10 +112,10 @@ function survey(db: DatabaseSync, now: Date, area: string | undefined, language:
           template: project.template,
           area: project.area,
           health: healthOf(sessions.counts, lastActivityAt, now),
-          // Fall back to the first active Now item so Home does not show "—" while the progress module is still empty.
-          position: progressPosition ?? firstActive('now_next', 'now'),
+          // While the progress module is empty, Now or else Next stands in, labelled so a plan does not pass for progress.
+          position: progressPosition ?? (current !== null ? STAND_IN[language].now + current : next !== null ? STAND_IN[language].next + next : null),
           sentence: firstActive('status', 'sentence'),
-          next_step: firstActive('now_next', 'next'),
+          next_step: next,
           sessions: sessions.counts,
           hosts: sessions.hosts,
           updated_at: project.changed ?? project.created_at,

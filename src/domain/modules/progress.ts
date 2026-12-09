@@ -61,6 +61,27 @@ export type ExperimentContent = z.infer<typeof Experiment>;
 const HYPOTHESIS_STATUS_ZH: Record<HypothesisContent['status'], string> = { open: '未决', supported: '支持', refuted: '否定', dropped: '放弃' };
 
 /**
+ * Whether two spellings of a metric's name (`isUnit` false) or of a unit name the same thing: they agree once width
+ * (full- and half-width), case and spacing are set aside, and for a metric also punctuation, which a unit is made of
+ * ("%"). Nothing looser counts, so a run of a genuinely different metric stays apart from the baseline.
+ */
+function isSpelledAlike(a: string, b: string, isUnit: boolean): boolean {
+  const key = (name: string): string => name.normalize('NFKC').toLowerCase().replace(isUnit ? /\s/gu : /[\s\p{P}]/gu, '');
+  return key(a) !== '' && key(a) === key(b);
+}
+
+/**
+ * The run with the baseline's own spelling of its metric and unit where it wrote either another way (`isSpelledAlike`),
+ * so the two compare; fields named in `kept` stay as they are.
+ */
+export function alignedWithBaseline(run: ExperimentContent, baseline: ExperimentContent, kept: string[] = []): ExperimentContent {
+  const isSameMetric = run.metric === baseline.metric || (!kept.includes('metric') && isSpelledAlike(run.metric, baseline.metric, false));
+  if (!isSameMetric) return run;
+  const isSameUnit = run.unit !== null && baseline.unit !== null && !kept.includes('unit') && isSpelledAlike(run.unit, baseline.unit, true);
+  return { ...run, metric: baseline.metric, unit: isSameUnit ? baseline.unit : run.unit };
+}
+
+/**
  * How far a run is from the baseline, in the baseline's unit. `null` without a baseline, or when the run measured
  * another metric or in another unit: a difference means something only between two runs measured the same way.
  */
@@ -306,7 +327,8 @@ const decisions: ModuleDefinition = {
   id: 'decisions',
   label: 'Decisions',
   question: 'What was decided, and why?',
-  slots: [{ id: 'decisions', label: 'In effect', cap: 5, fields: Decision, headline: 'decision' }],
+  // A decision is read against the ones around it in time: ranked by importance, the dates jump back and forth.
+  slots: [{ id: 'decisions', label: 'In effect', cap: 5, fields: Decision, headline: 'decision', newestFirst: 'decided_on' }],
   guidance: {
     belongs: '已经定下来并且还在生效的决定：一句决定、一句理由、日期。只记会影响后续工作的取舍。',
     excludes: '不写还在讨论的事（归 Options）；不写实现细节和例行操作；决定被推翻时不要改写原来那条。',

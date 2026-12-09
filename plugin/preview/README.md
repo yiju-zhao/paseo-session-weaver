@@ -50,6 +50,8 @@ Chrome through Playwright (a dev dependency of the plugin), so no browser is dow
 |---|---|
 | `react-native` | `react-native-web`, by a Vite alias |
 | `@getpaseo/plugin/client` (`useRpc`, `useSubscription`) | the real package, given a fake transport |
+| what Paseo's bundle loader adds to it (`useHosts`, `useSettings`, `openExternalUrl`) | `host-client.ts`, which re-exports the package with these added; add what a screen needs |
+| the build's Markdown-as-text loader (`CHANGELOG.md`, `OVERVIEW.md`) | a plugin in `vite.config.ts` |
 | `@getpaseo/plugin/client/ui` (`Icon`, `Modal`, `SidebarRow`, ...) | `host-ui.tsx`; add what a screen needs |
 | theme, `layout`, `navigation`, `openScreen` | `main.tsx`: two token sets, the three widths, an in-page router |
 | the plugin's server | `fake-base.ts`, answering every `base.*` call from `fixtures.ts`; on a copy, the real handlers |
@@ -59,7 +61,8 @@ The screens come from `registerBaseScreens`, the same function the plugin calls,
 The fake base applies the user's operations to the fixtures in memory and announces them over `base.changes`, so Undo,
 Clear and the like can be tried; a reload starts over. At startup every answer is parsed with its contract from
 `shared/base.ts`, and the page shows the mismatch instead of the screen if a fixture has drifted;
-`tests/base-client.test.ts` checks the same in `npm test`.
+`tests/base-client.test.ts` checks the same in `npm test`. `tests/preview.test.ts` builds the preview there, so a
+client import the stand-ins do not provide, or a file type the config cannot read, fails the tests instead of the page.
 
 ## On a copy of a real database
 

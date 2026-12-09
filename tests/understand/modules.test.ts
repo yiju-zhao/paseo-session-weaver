@@ -7,7 +7,7 @@ import type { ModuleId } from '../../src/domain/modules/definition.ts';
 import { inEnglish } from '../../src/server/center.ts';
 import type { LlmCall, LlmResult, LlmRunner } from '../../src/understand/llm.ts';
 import { FILL_CHAPTERS, FILL_MAX_REJECTIONS, pickFills, runModuleFill } from '../../src/understand/module-fill.ts';
-import { KEPT_TODOS, migrateProject, projectsToMigrate } from '../../src/understand/module-migration.ts';
+import { KEPT_TODOS, migrateProject, projectsToMigrate, queueGapFills, repairExperimentRuns, runDueRepairs } from '../../src/understand/module-migration.ts';
 import { pickAreaProjects, pickRoutingProjects, pickTemplateProjects, ROUTE_CHAPTERS, runAreaPick, runChapterRouting, runTemplatePick } from '../../src/understand/module-route.ts';
 import { Scheduler, SESSION_COOLDOWN_MS } from '../../src/understand/scheduler.ts';
 import { lastEvent, NOW, row, rows, setup } from '../domain/helpers.ts';
@@ -49,8 +49,8 @@ function session(key: string, turns: number, project?: string): void {
       .run(key, n, at, at);
   }
   t.db
-    .prepare('INSERT INTO session_maps (session_key, header, as_of_turn, updated_at) VALUES (?, ?, ?, ?)')
-    .run(key, `{"goal":${says('把旧表格导入新系统。', 1)},"state":${says('大文件还会超时。', turns)},"next":null}`, turns, NOW);
+    .prepare('INSERT INTO session_maps (session_key, header, title, as_of_turn, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(key, `{"goal":${says('把旧表格导入新系统。', 1)},"state":${says('大文件还会超时。', turns)},"next":null}`, '导入旧表格', turns, NOW);
   if (project) expect(t.user('link_session', { session: key, project }).status).toBe('applied');
 }
 
@@ -215,12 +215,27 @@ describe('routing chapters', () => {
     expect(pending(p, 'now_next')).toEqual({ pending: [{ session_key: S, position: 1 }], due: true });
     expect(pending(p, 'decisions')).toBeUndefined();
     expect(pickRoutingProjects(t.db)).toEqual([]);
-    expect(calls[0].prompt).toContain('<chapter address="s:abcd1234#c1" session="session claude:abcd1234" turns="s:abcd1234#1 至 s:abcd1234#3"');
+    expect(calls[0].prompt).toContain('<chapter address="s:abcd1234#c1" session="导入旧表格" turns="s:abcd1234#1 至 s:abcd1234#3"');
     expect(calls[0].prompt).toContain('<chapter address="s:abcd1234#c2"');
     expect(calls[0].prompt).toContain('open="true"');
     expect(calls[0].prompt).toContain('- path（Path：Which outcomes make it up, and how far is each?）');
     expect(calls[0].prompt).not.toContain('- status（');
     expect(calls[0].prompt).not.toContain('- sessions（');
+  });
+
+  test("the routing is told while the project's progress module is empty, so chapters that can fill it reach it", async () => {
+    const p = project();
+    session(S, 6, p);
+    chapter(1, 1, 3);
+    const seen = model((tools) => void tools.route_chapters({ routes: [{ chapter: 's:abcd1234#c1', modules: [] }], looks_like: null }));
+    await runChapterRouting(t.db, t.deps, seen.runner, p, { model: MODEL });
+    expect(seen.calls[0].prompt).toContain('- path（Path：Which outcomes make it up, and how far is each?）【现在是空的】');
+    expect(seen.calls[0].system).toContain('标了"现在是空的"的进度模块');
+
+    t.ai('add_module_item', { project: p, module: 'path', slot: 'outcomes', content: { title: 'Importer ships', done_when: 'It works.', status: 'doing' } });
+    chapter(2, 4, 6);
+    await runChapterRouting(t.db, t.deps, seen.runner, p, { model: MODEL });
+    expect(seen.calls[1].prompt).not.toContain('【现在是空的】');
   });
 
   test('a chapter is read again only when it closes or gains a key moment', async () => {
@@ -498,6 +513,101 @@ describe('filling a module', () => {
   });
 });
 
+// ---- gaps --------------------------------------------------------------------------------------------------------
+
+describe('a module empty where the page needs it', () => {
+  test('an empty progress module is filled from the latest chapters and the old board, told to write only what a source says', async () => {
+    const p = project();
+    session(S, 6, p);
+    chapter(1, 1, 3);
+    chapter(2, 4, 6);
+    t.ai('upsert_milestone', { project: p, title: 'Schema is agreed', status: 'done' });
+    t.ai('add_module_item', { project: p, module: 'now_next', slot: 'next', content: { text: '补上回归测试。' }, archived: true });
+    expect(queueGapFills(t.db, new Date(NOW))).toBe(2);
+    expect(pickFills(t.db)).toEqual([{ project: p, module: 'goal' }, { project: p, module: 'path' }]);
+
+    const { runner, calls } = model((tools) => void tools.add_item({
+      list: 'outcomes', content: { title: 'Importer ships', done_when: '验收通过。', status: 'doing' }, sources: ['s:abcd1234#c2'], reason: '章节里在做',
+    }));
+    expect(await runModuleFill(t.db, t.deps, runner, p, 'path', { model: MODEL })).toMatchObject({ status: 'filled', applied: 1 });
+    const { system, prompt } = calls[0];
+    expect(system).toContain('这个模块的 Outcomes 还是空的');
+    expect(prompt).toMatch(/<chapter address="s:abcd1234#c1"[^]*<chapter address="s:abcd1234#c2"/);
+    expect(prompt).toContain('<record address="brief" kind="brief">简介：让团队用一条命令把旧表格导入新系统。；完成标准：十万行两分钟内导完。</record>');
+    expect(prompt).toContain('kind="milestone">Schema is agreed（done）</record>');
+    expect(prompt).toContain('kind="todo">补上回归测试。</record>');
+    expect(pending(p, 'path')).toEqual({ pending: [], due: false });
+
+    // Once it holds something, the module reads what is routed to it and nothing more.
+    t.db.prepare("UPDATE module_fills SET due_since = ? WHERE project_id = ? AND module = 'path'").run(NOW, p);
+    const never = model(() => undefined);
+    expect(await runModuleFill(t.db, t.deps, never.runner, p, 'path', { model: MODEL })).toMatchObject({ called: false });
+  });
+
+  test('Goal without Why or Not doing reads the brief and the latest chapters, and is told what each one is', async () => {
+    const p = project();
+    session(S, 3, p);
+    chapter(1, 1, 3);
+    t.ai('add_module_item', { project: p, module: 'goal', slot: 'objective', content: { text: '一条命令导入旧表格。' } });
+    t.ai('add_module_item', { project: p, module: 'goal', slot: 'why', content: { text: '手工清洗太慢。' } });
+    expect(queueGapFills(t.db, new Date(NOW))).toBe(2);
+    const { runner, calls } = model(() => undefined);
+    await runModuleFill(t.db, t.deps, runner, p, 'goal', { model: MODEL });
+    expect(calls[0].system).toContain('这个模块的 Not doing 还是空的');
+    expect(calls[0].system).toContain('Not doing：用户明确说不做');
+    expect(calls[0].system).not.toContain('- Why：');
+    expect(calls[0].prompt).toContain('<record address="brief" kind="brief">');
+    expect(calls[0].prompt).toContain('<chapter address="s:abcd1234#c1"');
+  });
+
+  test('a module with gaps and nothing to read about them is settled without a call', async () => {
+    const p = t.user('create_project', { title: 'Bare' }).id;
+    t.user('set_template', { project: p, template: 'pipeline' });
+    expect(queueGapFills(t.db, new Date(NOW))).toBe(2);
+    const never = model(() => undefined);
+    expect(await runModuleFill(t.db, t.deps, never.runner, p, 'pipeline', { model: MODEL })).toMatchObject({ called: false });
+    expect(pickFills(t.db)).toEqual([{ project: p, module: 'goal' }]);
+  });
+});
+
+describe('repairing the runs of Experiments', () => {
+  const run = (change: string, metric: string, extra: Record<string, unknown> = {}) =>
+    ({ change, metric, value: 70, unit: '%', conclusion: 'It ran.', ...extra });
+
+  test("a run takes the baseline's spelling of its metric and the day of its latest chapter or turn, as the curator's edit", async () => {
+    const p = project('research');
+    session(S, 6, p);
+    chapter(1, 1, 3);
+    chapter(2, 4, 6);
+    const add = (slot: string, content: Record<string, unknown>, evidence: string[]) =>
+      t.ai('add_module_item', { project: p, module: 'experiments', slot, content }, { evidence }).id;
+    // Written before there was a baseline to align with.
+    const variant = add('recent', run('Bigger batch.', 'dev验收-通过率'), ['s:abcd1234#c1', 's:abcd1234#5']);
+    const baseline = add('baseline', run('Default setup.', 'Dev 验收通过率'), ['s:abcd1234#c2']);
+    const dated = add('best', run('Halved the rate.', 'Dev 验收通过率', { ran_on: '2026-10-01' }), ['s:abcd1234#c2']);
+    const unsourced = add('recent', run('Smaller batch.', 'Dev 验收通过率'), ['chunk:1']);
+
+    expect(repairExperimentRuns(t.db, t.deps)).toBe(2);
+    const content = (id: string) => getModuleItems(t.db, p, 'experiments').flatMap((list) => list.active).find((item) => item.id === id)!.content;
+    // Its latest source decides: turn 5 ended after chapter 1 did, on the 27th.
+    expect(content(variant)).toMatchObject({ metric: 'Dev 验收通过率', ran_on: '2026-10-27' });
+    expect(content(baseline)).toMatchObject({ ran_on: '2026-10-27' });
+    expect(content(dated)).toMatchObject({ ran_on: '2026-10-01' });
+    expect(content(unsourced)).toMatchObject({ ran_on: null });
+    expect(lastEvent(t.db)).toMatchObject({ op: 'edit_module_item', actor: 'ai:curator', evidence: '["s:abcd1234#c1","s:abcd1234#5"]' });
+    expect(repairExperimentRuns(t.db, t.deps)).toBe(0);
+  });
+
+  test('the repairs a migration left due run once', () => {
+    const p = project();
+    t.user('add_module_item', { project: p, module: 'goal', slot: 'why', content: { text: '手工清洗太慢。' } });
+    t.user('add_module_item', { project: p, module: 'goal', slot: 'non_goals', content: { text: '不支持别家格式。' } });
+    expect(runDueRepairs(t.db, t.deps)).toEqual({ gaps: 1, runs: 0 });
+    expect(pickFills(t.db)).toEqual([{ project: p, module: 'path' }]);
+    expect(runDueRepairs(t.db, t.deps)).toBeNull();
+  });
+});
+
 // ---- the host's language -----------------------------------------------------------------------------------------
 
 test('inside Paseo a call is asked to write in English, except one that keeps the language of its sources', async () => {
@@ -648,6 +758,7 @@ describe('migrating a project from the old board', () => {
     expect(prompts['Now / Next']).toContain('kind="todo">todo 1</record>');
     expect(prompts['Now / Next']).not.toContain('finished long ago');
     expect(prompts.Path).toContain('kind="milestone">Schema is agreed（done）</record>');
+    expect(prompts.Path).toContain('<record address="brief" kind="brief">');
     expect(prompts.Goal).toContain('<record address="brief" kind="brief">简介：让团队用一条命令把旧表格导入新系统。；完成标准：十万行两分钟内导完。</record>');
 
     const next = getModuleItems(t.db, p, 'now_next')[1];

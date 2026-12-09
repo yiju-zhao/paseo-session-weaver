@@ -103,7 +103,7 @@ describe('the layered reads', () => {
     expect(await lines('pm_home')).toEqual([
       'Areas: company',
       'Focus',
-      `- P0 · Importer · Build · needs you · The import runs. · next: Add an error report. · 1 needs input · area company · active 2026-10-29 12:00 · ${focus}`,
+      `- P0 · Importer · Build · needs you · Next: Add an error report. · The import runs. · next: Add an error report. · 1 needs input · area company · active 2026-10-29 12:00 · ${focus}`,
       'Later',
       `- - · Hiring · Pipeline · moving · active 2026-10-29 12:00 · ${later}`,
       'No project · moving · 1 running · s:bbbb2222',

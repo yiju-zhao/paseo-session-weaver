@@ -8,11 +8,19 @@ import { getSession, listSessions, mergeTarget } from '../server/sessions-repo.t
 import type { SourceRow } from '../server/sources-repo.ts';
 import type { Turn } from '../server/turns.ts';
 import type { ToolInfo, Truncation } from '../shared/ingest-v2.ts';
-import { assignShortIds, shortIdSource } from '../shared/session-key.ts';
+import { assignShortIds, isShortIdOf } from '../shared/session-key.ts';
 import { ContextAddressError } from './address.ts';
 
 export const REFUSAL_NOTE = '此段曾被摘要模型拒绝，中心没有它的摘要';
 export const ISOLATED_TEXT = '因摘要被拒而隔离，后台不提供正文';
+
+/** Who reads a record: agents over MCP read Chinese, the plugin's screens English. */
+export type RecordLanguage = 'zh' | 'en';
+/** What a record says in place of an original the center does not hold, in the reader's language. */
+export const RECORD_TEXT: Record<RecordLanguage, { missing: string; cleared: string; input: string; output: string; error: string }> = {
+  zh: { missing: '原文不在库里', cleared: '中心已清除这段详情', input: '【输入】', output: '【输出】', error: '【错误】' },
+  en: { missing: 'The original is not stored in the center.', cleared: 'The center cleared this detail.', input: '[Input]', output: '[Output]', error: '[Error]' },
+};
 
 export function resolveSession(db: DatabaseSync, shortId: string): { key: string; short: string } {
   const ids = assignShortIds(
@@ -21,7 +29,7 @@ export function resolveSession(db: DatabaseSync, shortId: string): { key: string
       .all()
       .map((s) => String(s.key)),
   );
-  const candidates = [...ids].filter(([key, id]) => id === shortId || shortIdSource(key).startsWith(shortId));
+  const candidates = [...ids].filter(([key, id]) => id === shortId || isShortIdOf(shortId, key));
   const keys = [...new Set(candidates.map(([key]) => mergeTarget(db, key)))];
   if (keys.length !== 1) throw new ContextAddressError(keys.length ? `session 短 ID 不唯一：${shortId}` : `找不到 session：${shortId}`);
   return { key: keys[0], short: ids.get(keys[0])! };
@@ -257,7 +265,8 @@ function agentMessageBody(tool: ToolInfo): string {
   return [tool.input, tool.output, tool.error].filter(Boolean).join('\n\n');
 }
 
-export function readTurn(db: DatabaseSync, shortId: string, turn: number, background = false): { address: string; items: Item[] } {
+export function readTurn(db: DatabaseSync, shortId: string, turn: number, background = false, language: RecordLanguage = 'zh'): { address: string; items: Item[] } {
+  const words = RECORD_TEXT[language];
   const { key, short } = resolveSession(db, shortId);
   const address = 's:' + short + '#' + turn;
   const rows = db
@@ -274,20 +283,20 @@ export function readTurn(db: DatabaseSync, shortId: string, turn: number, backgr
         const cleared = !!meta.detail_cleared_at;
         const body = cleared ? '' : agentMessageBody(tool) || (r.text ?? '');
         return {
-          ...(cleared ? { cleared: true, detail: '中心已清除这段详情' } : {}),
+          ...(cleared ? { cleared: true, detail: words.cleared } : {}),
           address: address + '.' + (i + 1),
           kind: 'assistant',
           refused: !!r.refused,
-          text: isHidden ? ISOLATED_TEXT : (body || '原文不在库里'),
+          text: isHidden ? ISOLATED_TEXT : (body || words.missing),
           tool: null,
         };
       }
       return {
-        ...(meta.detail_cleared_at ? { cleared: true, detail: '中心已清除这段详情' } : {}),
+        ...(meta.detail_cleared_at ? { cleared: true, detail: words.cleared } : {}),
         address: address + '.' + (i + 1),
         kind: r.kind,
         refused: !!r.refused,
-        text: isHidden ? ISOLATED_TEXT : (r.text ?? '原文不在库里'),
+        text: isHidden ? ISOLATED_TEXT : (r.text ?? words.missing),
         tool: tool
           ? { name: tool.name, input: meta.input_preview ?? Array.from(tool.input).slice(0, 200).join(''), status: tool.status, exit_code: tool.exit_code }
           : null,
@@ -296,8 +305,9 @@ export function readTurn(db: DatabaseSync, shortId: string, turn: number, backgr
   };
 }
 
-export function formatToolText(tool: { input: string; output: string; error: string | null }) {
-  return [tool.input && '【输入】\n' + tool.input, tool.output && '【输出】\n' + tool.output, tool.error && '【错误】\n' + tool.error]
+export function formatToolText(tool: { input: string; output: string; error: string | null }, language: RecordLanguage = 'zh') {
+  const words = RECORD_TEXT[language];
+  return [tool.input && words.input + '\n' + tool.input, tool.output && words.output + '\n' + tool.output, tool.error && words.error + '\n' + tool.error]
     .filter(Boolean).join('\n\n');
 }
 
@@ -312,7 +322,7 @@ export function readItem(
   shortId: string,
   turn: number,
   item: number,
-  { offset }: { offset: number },
+  { offset, language = 'zh' }: { offset: number; language?: RecordLanguage },
 ) {
   const { key, short } = resolveSession(db, shortId);
   const address = 's:' + short + '#' + turn + '.' + item;
@@ -326,11 +336,12 @@ export function readItem(
   const isAgentMessage = tool?.name === 'agent_message';
   const cleared = meta.detail_cleared_at ? { ts: row.ts, hash: row.content_hash } : null;
   const missing = !!cleared || row.text === null || (!tool && row.text === '');
-  const rawBody = tool && !missing ? (isAgentMessage ? agentMessageBody(tool) || (row.text ?? '') : formatToolText(tool)) : (row.text ?? '');
+  const words = RECORD_TEXT[language];
+  const rawBody = tool && !missing ? (isAgentMessage ? agentMessageBody(tool) || (row.text ?? '') : formatToolText(tool, language)) : (row.text ?? '');
   const page = textPage(rawBody, offset);
   let text = page.text;
-  if (cleared && tool) text = isAgentMessage ? '中心已清除这段详情' : `中心已清除这段详情 · ${tool.name} ${meta.input_preview ?? ''} · ${tool.status}`;
-  else if (missing) text = '原文不在库里';
+  if (cleared && tool) text = isAgentMessage ? words.cleared : `${words.cleared} · ${tool.name} ${meta.input_preview ?? ''} · ${tool.status}`;
+  else if (missing) text = words.missing;
   return {
     address,
     kind: isAgentMessage ? 'assistant' : row.kind,

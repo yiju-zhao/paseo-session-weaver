@@ -21,7 +21,7 @@ import type { ChangeFeed } from '../../src/server/change-feed.ts';
 import { collectionHealth, configuredSources } from '../../src/server/coverage.ts';
 import { requestSync } from '../../src/server/http.ts';
 import { searchBase } from '../../src/server/search.ts';
-import { listSessions, mergeTarget } from '../../src/server/sessions-repo.ts';
+import { listSessions, mergeTarget, sessionTitles } from '../../src/server/sessions-repo.ts';
 import { assignShortIds } from '../../src/shared/session-key.ts';
 import type { StreamMessage } from '../../src/shared/stream-protocol.ts';
 import {
@@ -283,10 +283,8 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
     let activeLabel: string | null = null;
     let activeHost: string | null = null;
     if (activity.activeSessionKey) {
-      const row = db.prepare('SELECT title, machine FROM sessions WHERE key = ?').get(activity.activeSessionKey) as
-        | { title: string | null; machine: string | null }
-        | undefined;
-      activeLabel = row?.title?.trim() || null;
+      const row = db.prepare('SELECT machine FROM sessions WHERE key = ?').get(activity.activeSessionKey) as { machine: string | null } | undefined;
+      activeLabel = sessionTitles(db).get(activity.activeSessionKey) || null;
       activeHost = row?.machine?.trim() || null;
     } else if (activity.activeProjectId) {
       const row = db.prepare('SELECT title FROM projects WHERE id = ?').get(activity.activeProjectId) as { title: string | null } | undefined;
@@ -343,7 +341,7 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
         return found && { kind: 'chapter' as const, address, ...found };
       }
       if (parsed?.kind === 'item') {
-        const { kind: itemKind, ...item } = await explicitItem(db, parsed.session, parsed.turn, parsed.item, offset ?? 0, sources.upstream);
+        const { kind: itemKind, ...item } = await explicitItem(db, parsed.session, parsed.turn, parsed.item, offset ?? 0, sources.upstream, { language: 'en' });
         return { kind: 'item' as const, item_kind: itemKind, ...item };
       }
     } catch (error) {

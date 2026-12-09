@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { ContextAddressError, parseAddress } from '../context/address.ts';
 import { REFUSAL_NOTE, readTurn, resolveSession } from '../context/read.ts';
+import type { RecordLanguage } from '../context/read.ts';
 import { getSession } from '../server/sessions-repo.ts';
 import type { SessionView } from '../server/sessions-repo.ts';
 import type { Digest } from '../understand/digest.ts';
@@ -165,7 +166,7 @@ function chunkIds(text: string | null): number[] {
  * the conversation text, so the page can show the source of a decision. `null` when the reference is malformed or
  * names nothing. Text is cut to `EVIDENCE_CHUNK_CHARS` per chunk; nothing is written.
  */
-export function getEvidence(db: DatabaseSync, now: Date, ref: string): EvidenceView | null {
+export function getEvidence(db: DatabaseSync, now: Date, ref: string, language: RecordLanguage = 'zh'): EvidenceView | null {
   const parsed = parseEvidenceRef(ref);
   if (parsed === null) return null;
 
@@ -178,7 +179,7 @@ export function getEvidence(db: DatabaseSync, now: Date, ref: string): EvidenceV
       const { key } = resolveSession(db, parsed.session);
       view.session_key = key;
       view.session = getSession(db, key, now);
-      view.turn = readTurn(db, parsed.session, parsed.id);
+      view.turn = readTurn(db, parsed.session, parsed.id, false, language);
       if (view.turn.items.some(item => item.refused)) view.refusal_note = REFUSAL_NOTE;
       const bounds = db.prepare('SELECT ts_start, ts_end FROM turns WHERE session_key=? AND n=?').get(key, parsed.id)!;
       view.ts_start = bounds.ts_start as string | null;

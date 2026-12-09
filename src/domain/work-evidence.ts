@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import type { ProjectDetail } from './read.ts';
-import { mergeTarget } from '../server/sessions-repo.ts';
+import { mergeTarget, sessionTitles } from '../server/sessions-repo.ts';
 import { assignShortIds } from '../shared/session-key.ts';
 
 /** Item IDs survive project merges. Match the primary record of each change against its current project. */
@@ -38,8 +38,7 @@ export function projectWorkSources(db: DatabaseSync, project: ProjectDetail) {
   });
   const evidence_sessions: Record<string, { short_id: string; title: string }> = {};
   if (legacy.length) {
-    const rows = db.prepare('SELECT key, title FROM sessions').all();
-    const titles = new Map(rows.map(row => [String(row.key), String(row.title ?? '')]));
+    const titles = sessionTitles(db);
     const ids = assignShortIds([...titles.keys()]);
     const owners = db.prepare(`SELECT r.value ->> 'ref' AS ref, coalesce(c.session_key,d.session_key) AS key
       FROM json_each(?) r
