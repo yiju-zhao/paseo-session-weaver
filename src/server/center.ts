@@ -46,7 +46,7 @@ export type RunningCenter = {
   db: DatabaseSync;
   port: number;
   previews: ReturnType<typeof createMergePreviews>;
-  scheduler: (NonNullable<AppOptions['scheduler']> & Partial<Pick<Scheduler, 'prioritizeSessionMap' | 'prioritizeTurnHeaders' | 'activity' | 'resetErrors' | 'getWeavingMode' | 'setWeavingMode' | 'resumeNow' | 'requestManualWeave' | 'wake'>>) | null;
+  scheduler: (NonNullable<AppOptions['scheduler']> & Partial<Pick<Scheduler, 'prioritizeSessionMap' | 'prioritizeRegroupSessionMap' | 'prioritizeTurnHeaders' | 'activity' | 'resetErrors' | 'getWeavingMode' | 'setWeavingMode' | 'resumeNow' | 'requestManualWeave' | 'wake'>>) | null;
   feed: ChangeFeed;
   settings: Settings;
   /** Runs one model call on the provider its model names. */

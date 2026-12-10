@@ -3,10 +3,11 @@ import { expect, test } from 'vitest';
 import { collectHostCounts, hostColor, matchesHostFilter, toggleHostSelection } from '../client/base/host-model.ts';
 import { addressLabel, citedRange, sessionOf } from '../client/base/record-model.ts';
 import {
-  advanceReweave, CHAPTER_TAG_PALETTE, chaptersSignature, chapterTopicOf, collectChapterTopics,
-  filterChaptersByTopic, groupByTurn, IDLE_REWEAVE_STATE, liveRoadmapChildren, normalizeTopicKey, railDotOpacity,
-  railTitleOpacity, REWEAVE_TIMEOUT_MS, reweaveNoteOf, roadmapChildren, shortTurnSpan, stamp, startReweave,
-  summarizeSessionMapWeaving, timeSpan, turnOf, turnSpan, type MapChapter, type SessionNode,
+  advanceRegroup, advanceReweave, CHAPTER_TAG_PALETTE, chaptersSignature, chapterTopicOf, collectChapterTopics,
+  filterChaptersByTopic, groupByTurn, IDLE_REGROUP_STATE, IDLE_REWEAVE_STATE, liveRoadmapChildren, normalizeTopicKey,
+  railDotOpacity, railTitleOpacity, REGROUP_RECOMMEND_CHAPTERS, REGROUP_UI_MIN_CHAPTERS, REWEAVE_TIMEOUT_MS,
+  reweaveNoteOf, roadmapChildren, shortTurnSpan, shouldHighlightRegroup, shouldShowRegroupButton, stamp, startRegroup,
+  startReweave, summarizeSessionMapWeaving, timeSpan, turnOf, turnSpan, type MapChapter, type SessionNode,
 } from '../client/base/session-map-model.ts';
 import { createFakeBase } from '../preview/fake-base.ts';
 import { baseMapQueue, baseSessionMap } from '../shared/base.ts';
@@ -353,4 +354,39 @@ test('summarizeSessionMapWeaving maps every server weaving state to an actionabl
   const waiting = summarizeSessionMapWeaving({ chapters: emptyChapters, turns: 1, weaving: { state: 'waiting_turn' } }, CLOCK);
   expect(waiting).toMatchObject({ state: 'waiting_turn', tone: 'muted', shouldPoll: true });
   expect(summarizeSessionMapWeaving({ chapters: oneChapter, turns: 2, weaving: { state: 'waiting_turn' } }, CLOCK)).toBeNull();
+});
+
+test('pure regroup state machine tracks thresholds, compression completion, failure stop, timeout, and preview RPC', async () => {
+  expect(shouldShowRegroupButton(REGROUP_UI_MIN_CHAPTERS - 1)).toBe(false);
+  expect(shouldShowRegroupButton(REGROUP_UI_MIN_CHAPTERS)).toBe(true);
+  expect(shouldHighlightRegroup(REGROUP_RECOMMEND_CHAPTERS - 1)).toBe(false);
+  expect(shouldHighlightRegroup(REGROUP_RECOMMEND_CHAPTERS)).toBe(true);
+
+  const initialChapters = Array.from({ length: 12 }, (_, idx) => ({
+    position: idx + 1,
+    tag: 'Core',
+    title: `Step ${idx + 1}`,
+    last_turn: `s:ab12#${(idx + 1) * 2}`,
+  }));
+  const baseline = chaptersSignature(initialChapters);
+
+  expect(startRegroup('paused', baseline, 12, 1000)).toEqual({ status: 'paused' });
+  const active = startRegroup('auto', baseline, 12, 1000);
+  expect(active).toEqual({ status: 'regrouping', baselineSignature: baseline, baselineCount: 12, startedAt: 1000 });
+  // Stays active while unchanged.
+  expect(advanceRegroup(active, initialChapters, 4000, 'weaving')).toBe(active);
+  // Stops spinning immediately when server reports a regroup failure.
+  expect(advanceRegroup(active, initialChapters, 5000, 'failed')).toBe(IDLE_REGROUP_STATE);
+  // Times out cleanly when stalled.
+  expect(advanceRegroup(active, initialChapters, 1000 + REWEAVE_TIMEOUT_MS)).toBe(IDLE_REGROUP_STATE);
+  // Transitions to done with fromCount -> toCount once fewer chapters arrive.
+  const compressed = [
+    { position: 1, tag: 'Core', title: 'Phase 1', last_turn: 's:ab12#12' },
+    { position: 2, tag: 'Core', title: 'Phase 2', last_turn: 's:ab12#24' },
+  ];
+  expect(advanceRegroup(active, compressed, 6000, 'ready')).toEqual({ status: 'done', fromCount: 12, toCount: 2 });
+
+  const fake = createFakeBase(CLOCK);
+  const res = boardSessionMaps.output.parse(await fake.invoke(boardSessionMaps.name, { action: 'regroup', session: 's:daa66d13' }));
+  expect(res.changed).toBe(1);
 });

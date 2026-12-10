@@ -17,6 +17,10 @@ const HISTORY_TITLE_OPACITY_SPAN = 0.5;
 export const REWEAVE_POLL_INTERVAL_MS = 3_500;
 export const WEAVING_POLL_INTERVAL_MS = 4_000;
 export const REWEAVE_TIMEOUT_MS = 180_000;
+/** Show the Regroup button in the Outline header once a session accumulates at least this many Level-1 chapters. */
+export const REGROUP_UI_MIN_CHAPTERS = 8;
+/** Proactively highlight Regroup with a dismissible hint bar once a session grows past this many Level-1 chapters. */
+export const REGROUP_RECOMMEND_CHAPTERS = 24;
 
 /**
  * Eight rich, high-contrast hues assigned in order of first appearance within a session, engineered for
@@ -108,6 +112,17 @@ export type ReweaveState =
   | { status: 'weaving'; baselineSignature: string; sawEmpty: boolean; startedAt: number };
 
 export const IDLE_REWEAVE_STATE: ReweaveState = { status: 'idle' };
+
+export type RegroupState =
+  | { status: 'idle' }
+  | { status: 'paused' }
+  | { status: 'regrouping'; baselineSignature: string; baselineCount: number; startedAt: number }
+  | { status: 'done'; fromCount: number; toCount: number };
+
+export const IDLE_REGROUP_STATE: RegroupState = { status: 'idle' };
+
+export const shouldShowRegroupButton = (chapterCount: number): boolean => chapterCount >= REGROUP_UI_MIN_CHAPTERS;
+export const shouldHighlightRegroup = (chapterCount: number): boolean => chapterCount >= REGROUP_RECOMMEND_CHAPTERS;
 
 export type ReweaveChapterSnapshot = Pick<MapChapter, 'position' | 'tag' | 'title' | 'last_turn'>;
 
@@ -372,6 +387,38 @@ export function advanceReweave(
 export function reweaveNoteOf(state: ReweaveState): ReweaveNote {
   if (state.status === 'idle') return null;
   return state.status;
+}
+
+/** Transitions the regroup state machine after the server accepts a `regroup` RPC. */
+export function startRegroup(
+  weavingMode: ReweaveWeavingMode | undefined,
+  baselineSignature: string,
+  baselineCount: number,
+  now: number,
+): RegroupState {
+  if (weavingMode === 'paused') return { status: 'paused' };
+  return { status: 'regrouping', baselineSignature, baselineCount, startedAt: now };
+}
+
+/**
+ * Advances an active non-destructive regroup state when fresh chapters arrive, a poll tick fires, or weaving reports
+ * a failure. Transitions to `done` with `fromCount -> toCount` once the chapter list compresses cleanly.
+ */
+export function advanceRegroup(
+  state: RegroupState,
+  chapters: readonly ReweaveChapterSnapshot[],
+  now: number,
+  weavingState?: SessionMapWeaving['state'],
+  timeoutMs: number = REWEAVE_TIMEOUT_MS,
+): RegroupState {
+  if (state.status !== 'regrouping') return state;
+  if (weavingState === 'failed' || now - state.startedAt >= timeoutMs) return IDLE_REGROUP_STATE;
+  if (chapters.length > 0 && chaptersSignature(chapters) !== state.baselineSignature) {
+    return chapters.length < state.baselineCount
+      ? { status: 'done', fromCount: state.baselineCount, toCount: chapters.length }
+      : IDLE_REGROUP_STATE;
+  }
+  return state;
 }
 
 export type SessionMapWeaving = NonNullable<SessionMap['weaving']>;

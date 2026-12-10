@@ -4,6 +4,8 @@ import { getSessionMap } from '../../src/context/session-map.ts';
 import { sessionTools } from '../../src/mcp/context-tools.ts';
 import {
   buildMapPrompt,
+  buildRegroupPrompt,
+  canRegroupSessionMap,
   closeEndedChapters,
   isHostWeavingPaused,
   KEY_MOMENTS_MAX,
@@ -21,9 +23,13 @@ import {
   queueMapBackfill,
   readMapLanguage,
   readPausedWeavingHosts,
+  REGROUP_MIN_CHAPTERS,
+  regroupTargetRange,
+  regroupViolations,
   requestSessionMapNow,
   retryFailedMaps,
   reweaveSessionMap,
+  runRegroupSessionMap,
   runSessionMap,
   SENTENCE_MAX_CHARS,
   setHostWeavingPaused,
@@ -33,7 +39,7 @@ import {
   writeMapLanguage,
 } from '../../src/understand/chapters.ts';
 import { buildTurnHeadersPrompt, pickTurnHeaderSession, TURN_HEADERS_TIMEOUT_MS } from '../../src/understand/turn-headers.ts';
-import type { MapDraft, MapSlice } from '../../src/understand/chapters.ts';
+import type { MapDraft, MapSlice, RegroupDraft, RegroupSourceChapter } from '../../src/understand/chapters.ts';
 import { MIN_DIGEST_CHARS, nextWindow, runDigest } from '../../src/understand/digest.ts';
 import type { LlmCall, LlmResult, LlmRunner } from '../../src/understand/llm.ts';
 import { DEBOUNCE_MS, Scheduler } from '../../src/understand/scheduler.ts';
@@ -991,5 +997,245 @@ describe('session-scoped chapter topic tags and reweaveSessionMap', () => {
     // Projects and online host sessions remain untouched.
     expect(center.db.prepare("SELECT count(*) AS n FROM projects WHERE id='p_keep'").get()).toEqual({ n: 1 });
     expect(center.db.prepare('SELECT count(*) AS n FROM sessions WHERE key=?').get(key)).toEqual({ n: 1 });
+  });
+});
+
+describe('regroup long outline into coarser Level-1 chapters', () => {
+  function seedChapters(count: number, turnsPerChapter = 2, lastClosed = 0): void {
+    const nowIso = center.now.toISOString();
+    const totalTurns = count * turnsPerChapter;
+    const header = JSON.stringify({
+      goal: says('Ship the multi-phase feature cleanly', 1),
+      state: says(`Completed ${count} steps`, totalTurns),
+      next: null,
+    });
+    center.db
+      .prepare(
+        `INSERT INTO session_maps (session_key, header, title, as_of_turn, due_since, backfill, failures, updated_at)
+         VALUES (?, ?, 'Long session', ?, NULL, 0, 0, ?)
+         ON CONFLICT(session_key) DO UPDATE SET header=excluded.header, title=excluded.title, as_of_turn=excluded.as_of_turn, due_since=NULL, failures=0, updated_at=excluded.updated_at`,
+      )
+      .run(key, header, totalTurns, nowIso);
+    center.db.prepare('DELETE FROM session_chapters WHERE session_key=?').run(key);
+    const insert = center.db.prepare(
+      `INSERT INTO session_chapters (session_key, position, tag, title, asked, outcome, key_moments, turn_start, turn_end, closed, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (let i = 1; i <= count; i++) {
+      const start = (i - 1) * turnsPerChapter + 1;
+      const end = i * turnsPerChapter;
+      insert.run(
+        key,
+        i,
+        i <= count / 2 ? 'Design' : 'Rollout',
+        `Step ${i}`,
+        JSON.stringify(says(`Asked for step ${i}`, start)),
+        JSON.stringify(says(`Finished step ${i}`, end)),
+        JSON.stringify([{ kind: 'result', text: `Verified step ${i}`, turn: end }]),
+        start,
+        end,
+        i < count || lastClosed === 1 ? 1 : 0,
+        nowIso,
+      );
+    }
+  }
+
+  test('regroupTargetRange scales smoothly from small outlines to 100+ chapter outlines', () => {
+    expect(regroupTargetRange(6)).toEqual({ min: 1, idealMin: 2, idealMax: 3, max: 3 });
+    expect(regroupTargetRange(10).max).toBeLessThanOrEqual(6);
+    const hundred = regroupTargetRange(100);
+    expect(hundred.idealMin).toBeGreaterThanOrEqual(8);
+    expect(hundred.idealMax).toBeLessThanOrEqual(16);
+    expect(hundred.max).toBeLessThanOrEqual(20);
+    const huge = regroupTargetRange(250);
+    expect(huge.idealMax).toBeLessThanOrEqual(20);
+    expect(huge.max).toBeLessThanOrEqual(24);
+  });
+
+  test('regroupViolations enforces compression cap, exact contiguous chapter coverage, and valid turn citations', () => {
+    const existing: RegroupSourceChapter[] = Array.from({ length: 10 }, (_, idx) => {
+      const pos = idx + 1;
+      const start = idx * 2 + 1;
+      const end = start + 1;
+      return {
+        position: pos,
+        tag: 'Core',
+        title: `Step ${pos}`,
+        asked: says(`Ask ${pos}`, start),
+        outcome: says(`Outcome ${pos}`, end),
+        key_moments: [],
+        turn_start: start,
+        turn_end: end,
+        closed: pos < 10 ? 1 : 0,
+      };
+    });
+    const validTurns = new Set(Array.from({ length: 20 }, (_, i) => i + 1));
+
+    const validDraft: RegroupDraft = {
+      header: {
+        title: 'Multi-step core work',
+        goal: says('Ship core work', 1),
+        state: says('All phases finished', 20),
+        next: null,
+      },
+      chapters: [
+        {
+          from_chapter: 1,
+          to_chapter: 4,
+          tag: 'Design',
+          title: 'Initial design and scaffold',
+          asked: says('Design the initial flow', 1),
+          outcome: says('Scaffolded core pipeline', 8),
+          key_moments: [{ kind: 'decision', text: 'Chose single-pass compression', turn: 5 }],
+        },
+        {
+          from_chapter: 5,
+          to_chapter: 10,
+          tag: 'Rollout',
+          title: 'Build, test, and verify',
+          asked: says('Implement and verify all steps', 9),
+          outcome: says('Completed full verification', 20),
+          key_moments: [{ kind: 'result', text: 'All tests passed', turn: 20 }],
+        },
+      ],
+    };
+    expect(regroupViolations(validDraft, existing, validTurns)).toEqual([]);
+
+    // Rejects when too many chapters remain (exceeds target.max).
+    const tooMany: RegroupDraft = {
+      ...validDraft,
+      chapters: existing.slice(0, 8).map((ch, idx) => ({
+        from_chapter: idx + 1,
+        to_chapter: idx === 7 ? 10 : idx + 1,
+        tag: 'Core',
+        title: ch.title,
+        asked: ch.asked,
+        outcome: idx === 7 ? existing[9]!.outcome : ch.outcome,
+        key_moments: [],
+      })),
+    };
+    expect(regroupViolations(tooMany, existing, validTurns).some((v) => v.includes('压缩后章节仍然过多'))).toBe(true);
+
+    // Rejects non-contiguous ranges and out-of-range turns.
+    const badRange: RegroupDraft = {
+      ...validDraft,
+      chapters: [
+        { ...validDraft.chapters[0]!, to_chapter: 3 },
+        { ...validDraft.chapters[1]!, from_chapter: 5, asked: says('Bad turn', 2) },
+      ],
+    };
+    const violations = regroupViolations(badRange, existing, validTurns);
+    expect(violations.some((v) => v.includes('from_chapter 必须是 4'))).toBe(true);
+    expect(violations.some((v) => v.includes('不在有效回合 9–20 之内'))).toBe(true);
+  });
+
+  test('runRegroupSessionMap atomically compresses chapters, preserves turn headers & trailing chapters, and leaves old chapters intact on failure', async () => {
+    await turnsThrough(24);
+    seedChapters(12, 2, 0);
+    // Seed cached Level-2 turn headers to confirm regroup leaves them completely untouched.
+    const nowIso = center.now.toISOString();
+    center.db
+      .prepare('INSERT INTO session_turn_headers(session_key, n, title, last_key, updated_at) VALUES (?, 1, ?, ?, ?)')
+      .run(key, 'Keep this turn header', 'a:1', nowIso);
+    expect(canRegroupSessionMap(center.db, key)).toBe(true);
+
+    // Failure path: rejected drafts never wipe existing chapters.
+    const failRunner: LlmRunner = async (call) => {
+      const tool = call.tools![0]!;
+      const invalidDraft: RegroupDraft = {
+        header: { title: 'Long session', goal: says('Goal', 1), state: says('State', 24), next: null },
+        chapters: [
+          { from_chapter: 1, to_chapter: 5, tag: 'Design', title: 'Incomplete range', asked: says('Ask', 1), outcome: says('Out', 10), key_moments: [] },
+        ],
+      };
+      const res = await tool.handler(invalidDraft);
+      expect(res.isError).toBe(true);
+      return SUCCESS;
+    };
+    const failed = await runRegroupSessionMap(center.db, deps, failRunner, key, { model: MODEL });
+    expect(failed.status).toBe('failed');
+    expect(getSessionMap(center.db, center.now, key).chapters).toHaveLength(12);
+
+    // Success path: also simulate a brand-new chapter #13 appended while the regroup LLM call is running.
+    const successRunner: LlmRunner = async (call) => {
+      expect(call.prompt).toContain('#12 [Rollout] Step 12');
+      // Simulate turn 25 arriving + chapter 13 being appended mid-flight.
+      center.db
+        .prepare(
+          `INSERT INTO session_chapters (session_key, position, tag, title, asked, outcome, key_moments, turn_start, turn_end, closed, updated_at)
+           VALUES (?, 13, 'Followup', 'Mid-flight chapter', ?, ?, '[]', 25, 25, 0, ?)`,
+        )
+        .run(key, JSON.stringify(says('New ask', 25)), JSON.stringify(says('New out', 25)), nowIso);
+
+      const tool = call.tools![0]!;
+      const draft: RegroupDraft = {
+        header: { title: 'Consolidated work', goal: says('Ship feature', 1), state: says('Phase 3 complete', 24), next: null },
+        chapters: [
+          { from_chapter: 1, to_chapter: 4, tag: 'Design', title: 'Architecture & planning', asked: says('Plan architecture', 1), outcome: says('Design approved', 8), key_moments: [{ kind: 'decision', text: 'Selected schema', turn: 6 }] },
+          { from_chapter: 5, to_chapter: 8, tag: 'design', title: 'Core implementation', asked: says('Build core', 9), outcome: says('Core implemented', 16), key_moments: [] },
+          { from_chapter: 9, to_chapter: 12, tag: 'Rollout', title: 'Testing & rollout', asked: says('Verify rollout', 17), outcome: says('Rollout ready', 24), key_moments: [{ kind: 'result', text: 'Green suite', turn: 24 }] },
+        ],
+      };
+      const res = await tool.handler(draft);
+      expect(res.isError).toBeFalsy();
+      return SUCCESS;
+    };
+
+    const ok = await runRegroupSessionMap(center.db, deps, successRunner, key, { model: MODEL });
+    expect(ok).toEqual({ status: 'regrouped', fromCount: 12, toCount: 4 });
+
+    const map = getSessionMap(center.db, center.now, key);
+    expect(map.chapters.map((c) => [c.position, c.tag, c.title, c.first_turn, c.last_turn, c.closed])).toEqual([
+      [1, 'Design', 'Architecture & planning', `s:${SHORT}#1`, `s:${SHORT}#8`, true],
+      [2, 'Design', 'Core implementation', `s:${SHORT}#9`, `s:${SHORT}#16`, true],
+      [3, 'Rollout', 'Testing & rollout', `s:${SHORT}#17`, `s:${SHORT}#24`, true],
+      [4, 'Followup', 'Mid-flight chapter', `s:${SHORT}#25`, `s:${SHORT}#25`, false],
+    ]);
+    // Cached Level-2 turn header stayed intact!
+    expect(center.db.prepare('SELECT title FROM session_turn_headers WHERE session_key=? AND n=1').get(key)).toEqual({ title: 'Keep this turn header' });
+  });
+
+  test('Scheduler prioritizes regroup in on_demand mode and records non-pausing errors without poisoning session_maps.failures', async () => {
+    await turnsThrough(12);
+    seedChapters(REGROUP_MIN_CHAPTERS, 2, 0);
+
+    // 1) Failure does not increment session_maps.failures and surfaces in activity().regroupErrors.
+    const errScheduler = new Scheduler(
+      center.db,
+      deps,
+      async () => ({ ok: false, kind: 'other', message: 'provider timeout', usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 }, costUsd: 0, durationMs: 1 }),
+      { digest: MODEL, curate: MODEL },
+    );
+    errScheduler.setWeavingMode('on_demand');
+    expect(errScheduler.prioritizeRegroupSessionMap(key)).toBe(true);
+    expect(errScheduler.activity().pendingRegroupKeys).toContain(key);
+    expect(await errScheduler.tick()).toBe('skipped');
+    expect(errScheduler.activity().regroupErrors?.[key]).toContain('provider timeout');
+    expect(center.db.prepare('SELECT failures FROM session_maps WHERE session_key=?').get(key)).toEqual({ failures: 0 });
+    expect(getSessionMap(center.db, center.now, key).chapters).toHaveLength(REGROUP_MIN_CHAPTERS);
+
+    // 2) Re-queuing clears the error and succeeds on the next tick.
+    const okScheduler = new Scheduler(
+      center.db,
+      deps,
+      async (call) => {
+        const tool = call.tools![0]!;
+        await tool.handler({
+          header: { title: 'Compressed map', goal: says('Finish feature', 1), state: says('Done', 12), next: null },
+          chapters: [
+            { from_chapter: 1, to_chapter: 3, tag: 'Design', title: 'Phase 1', asked: says('Start phase 1', 1), outcome: says('Finished phase 1', 6), key_moments: [] },
+            { from_chapter: 4, to_chapter: 6, tag: 'Rollout', title: 'Phase 2', asked: says('Start phase 2', 7), outcome: says('Finished phase 2', 12), key_moments: [] },
+          ],
+        } satisfies RegroupDraft);
+        return SUCCESS;
+      },
+      { digest: MODEL, curate: MODEL },
+    );
+    okScheduler.setWeavingMode('on_demand');
+    expect(okScheduler.prioritizeRegroupSessionMap(key)).toBe(true);
+    expect(await okScheduler.tick()).toBe('mapped');
+    expect(okScheduler.activity().pendingRegroupKeys).toBeUndefined();
+    expect(getSessionMap(center.db, center.now, key).chapters).toHaveLength(2);
+    expect(buildRegroupPrompt(center.db, key, []).prompt).toContain('当前一级章节数：0');
   });
 });

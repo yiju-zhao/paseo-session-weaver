@@ -21,12 +21,13 @@ import {
   type HostViewHandle, type JumpController, type WorkspaceAgentTracker,
 } from './session-chat-bridge.ts';
 import {
-  advanceReweave, chaptersSignature, chapterTopicOf, collectChapterTopics, filterChaptersByTopic, groupByTurn,
-  IDLE_REWEAVE_STATE, liveRoadmapChildren, railDotOpacity, railTitleOpacity, REWEAVE_POLL_INTERVAL_MS, reweaveNoteOf,
-  roadmapChildren, shortTurnSpan, startReweave, summarizeSessionMapWeaving, turnOf, WEAVING_POLL_INTERVAL_MS,
-  type Chapter, type ChapterTopic, type ReweaveNote, type ReweaveState, type RoadmapChild, type RoadmapChildKind,
-  type SessionMap, type SessionMapWeavingAction, type SessionMapWeavingNotice, type SessionNode, type TurnGroup,
-  type TurnHeader,
+  advanceRegroup, advanceReweave, chaptersSignature, chapterTopicOf, collectChapterTopics, filterChaptersByTopic,
+  groupByTurn, IDLE_REGROUP_STATE, IDLE_REWEAVE_STATE, liveRoadmapChildren, railDotOpacity, railTitleOpacity,
+  REWEAVE_POLL_INTERVAL_MS, reweaveNoteOf, roadmapChildren, shortTurnSpan, shouldHighlightRegroup,
+  shouldShowRegroupButton, startRegroup, startReweave, summarizeSessionMapWeaving, turnOf, WEAVING_POLL_INTERVAL_MS,
+  type Chapter, type ChapterTopic, type RegroupState, type ReweaveNote, type ReweaveState, type RoadmapChild,
+  type RoadmapChildKind, type SessionMap, type SessionMapWeavingAction, type SessionMapWeavingNotice,
+  type SessionNode, type TurnGroup, type TurnHeader,
 } from './session-map-model.ts';
 import {
   Button, Frame, HeaderBar, LinkButton, Loaded, Screen, ScrollTarget, SESSION_STATE_LABELS, SessionMark, SourceChip,
@@ -67,6 +68,16 @@ type ReweaveController = {
   note: ReweaveNote;
   error?: string;
   trigger(): void;
+};
+
+type RegroupController = {
+  canShow: boolean;
+  recommend: boolean;
+  isBusy: boolean;
+  state: RegroupState;
+  error?: string;
+  trigger(): void;
+  dismiss(): void;
 };
 
 type WeavingController = {
@@ -210,6 +221,9 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
   const jump = useChatJump(map, panelRef, inAgentPanel, agentAnchorElement);
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null);
   const [reweaveState, setReweaveState] = useState<ReweaveState>(IDLE_REWEAVE_STATE);
+  const [regroupState, setRegroupState] = useState<RegroupState>(IDLE_REGROUP_STATE);
+  const [regroupRevision, bumpRegroupRevision] = useState(0);
+  const [longHintDismissed, setLongHintDismissed] = useState(false);
 
   const chapters = map?.chapters ?? EMPTY_CHAPTERS;
   const sessionNodes = map?.nodes ?? EMPTY_NODES;
@@ -241,12 +255,29 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
     onSuccess(result, session) {
       if (session !== currentSessionRef.current) return;
       setSelectedTopic(null);
+      setRegroupState(IDLE_REGROUP_STATE);
       setReweaveState(
         result.changed > 0
           ? startReweave(result.weavingMode, chaptersSignature(chaptersRef.current), Date.now())
           : result.weavingMode === 'paused'
             ? { status: 'paused' }
             : IDLE_REWEAVE_STATE,
+      );
+      if (fetchStatusRef.current !== 'fetching') void refetchRef.current();
+    },
+  });
+  const regroup = useMutation({
+    mutationFn: (session: string) => sessionMaps({ action: 'regroup', session }),
+    onSuccess(result, session) {
+      if (session !== currentSessionRef.current) return;
+      setSelectedTopic(null);
+      setReweaveState(IDLE_REWEAVE_STATE);
+      setRegroupState(
+        result.changed > 0
+          ? startRegroup(result.weavingMode, chaptersSignature(chaptersRef.current), chaptersRef.current.length, Date.now())
+          : result.weavingMode === 'paused'
+            ? { status: 'paused' }
+            : IDLE_REGROUP_STATE,
       );
       if (fetchStatusRef.current !== 'fetching') void refetchRef.current();
     },
@@ -273,6 +304,7 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
     },
   });
   const resetReweave = reweave.reset;
+  const resetRegroup = regroup.reset;
   const resetRetry = retryMaps.reset;
   const resetResume = resumeWeaving.reset;
   const resetResumeHost = resumeHost.reset;
@@ -280,11 +312,14 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
   useEffect(() => {
     setSelectedTopic(null);
     setReweaveState(IDLE_REWEAVE_STATE);
+    setRegroupState(IDLE_REGROUP_STATE);
+    setLongHintDismissed(false);
     resetReweave();
+    resetRegroup();
     resetRetry();
     resetResume();
     resetResumeHost();
-  }, [map?.session, resetReweave, resetRetry, resetResume, resetResumeHost]);
+  }, [map?.session, resetReweave, resetRegroup, resetRetry, resetResume, resetResumeHost]);
 
   useEffect(() => {
     if (selectedTopic !== null && !topics.some((topic) => topic.key === selectedTopic)) {
@@ -296,6 +331,15 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
     if (reweaveState.status !== 'weaving') return;
     setReweaveState((prev) => advanceReweave(prev, chapters, Date.now()));
   }, [reweaveState.status, chapters, currentSignature]);
+
+  useEffect(() => {
+    if (regroupState.status !== 'regrouping') return;
+    const next = advanceRegroup(regroupState, chapters, Date.now(), weavingNotice?.state);
+    if (next !== regroupState) {
+      setRegroupState(next);
+      if (next.status === 'done') bumpRegroupRevision((n) => n + 1);
+    }
+  }, [regroupState, chapters, currentSignature, weavingNotice?.state]);
 
   useEffect(() => {
     if (reweaveState.status !== 'weaving') return;
@@ -311,15 +355,31 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
   }, [reweaveState]);
 
   useEffect(() => {
-    if (!weavingNotice?.shouldPoll || reweaveState.status === 'weaving') return;
+    if (regroupState.status !== 'regrouping') return;
+    const timer = setInterval(() => {
+      const next = advanceRegroup(regroupState, chaptersRef.current, Date.now(), weavingNotice?.state);
+      if (next.status !== 'regrouping') {
+        setRegroupState(next);
+        if (next.status === 'done') bumpRegroupRevision((n) => n + 1);
+        return;
+      }
+      if (fetchStatusRef.current !== 'fetching') void refetchRef.current();
+    }, REWEAVE_POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [regroupState, weavingNotice?.state]);
+
+  useEffect(() => {
+    if (!weavingNotice?.shouldPoll || reweaveState.status === 'weaving' || regroupState.status === 'regrouping') return;
     const timer = setInterval(() => {
       if (fetchStatusRef.current !== 'fetching') void refetchRef.current();
     }, WEAVING_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [weavingNotice?.shouldPoll, reweaveState.status]);
+  }, [weavingNotice?.shouldPoll, reweaveState.status, regroupState.status]);
+
+  const isMapBusy = reweave.isPending || regroup.isPending || reweaveNote === 'weaving' || regroupState.status === 'regrouping' || weavingNotice?.state === 'weaving';
 
   const reweaveCtrl: ReweaveController = {
-    isBusy: reweave.isPending || reweaveNote === 'weaving' || weavingNotice?.state === 'weaving',
+    isBusy: isMapBusy,
     note: reweaveNote,
     error: reweave.isError ? reweave.error.message : undefined,
     trigger: () => {
@@ -327,9 +387,24 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
     },
   };
 
+  const regroupCtrl: RegroupController = {
+    canShow: shouldShowRegroupButton(chapterGroups.length),
+    recommend: shouldHighlightRegroup(chapterGroups.length) && !longHintDismissed,
+    isBusy: regroup.isPending || regroupState.status === 'regrouping',
+    state: regroupState,
+    error: regroup.isError ? regroup.error.message : undefined,
+    trigger: () => {
+      if (map) regroup.mutate(map.session);
+    },
+    dismiss: () => {
+      setRegroupState(IDLE_REGROUP_STATE);
+      setLongHintDismissed(true);
+    },
+  };
+
   const weavingCtrl: WeavingController = {
     notice: weavingNotice,
-    isBusy: reweave.isPending || retryMaps.isPending || resumeWeaving.isPending || resumeHost.isPending,
+    isBusy: reweave.isPending || regroup.isPending || retryMaps.isPending || resumeWeaving.isPending || resumeHost.isPending,
     error: retryMaps.isError
       ? retryMaps.error.message
       : resumeWeaving.isError
@@ -367,6 +442,7 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
       onSelectTopic={setSelectedTopic}
       legendItems={allShown}
       reweave={reweaveCtrl}
+      regroup={regroupCtrl}
       weaving={weavingCtrl}
       pinned={inAgentPanel}
     />
@@ -378,7 +454,7 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
         <Screen bar={<StandaloneHeader map={map} onOpen={onOpen} />}>
           <Loaded query={query}>{(value) => value === null
             ? <Empty title={emptyTitle} text={emptyText} />
-            : <StandaloneMapBody key={value.session} map={value} topics={topics} selectedTopic={selectedTopic} onSelectTopic={setSelectedTopic} outlineHeader={outlineHeader} reweaveNote={reweaveNote} reweave={reweaveCtrl} weaving={weavingCtrl} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} />}</Loaded>
+            : <StandaloneMapBody key={value.session} map={value} topics={topics} selectedTopic={selectedTopic} onSelectTopic={setSelectedTopic} outlineHeader={outlineHeader} reweaveNote={reweaveNote} reweave={reweaveCtrl} weaving={weavingCtrl} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} regroupRevision={regroupRevision} />}</Loaded>
         </Screen>
         <JumpBanner jump={jump} />
       </View>
@@ -389,7 +465,7 @@ function SessionMapView({ map, query, inAgentPanel, panelRef: externalPanelRef, 
     <Frame scrollTopOnPhone top={<Top map={map} />} subheader={outlineHeader}>
       <Loaded query={query}>{(value) => value === null
         ? <Empty title={emptyTitle} text={emptyText} />
-        : <Roadmap key={value.session} map={value} topics={topics} selectedTopic={selectedTopic} onSelectTopic={setSelectedTopic} reweaveNote={reweaveNote} reweave={reweaveCtrl} weaving={weavingCtrl} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} />}</Loaded>
+        : <Roadmap key={value.session} map={value} topics={topics} selectedTopic={selectedTopic} onSelectTopic={setSelectedTopic} reweaveNote={reweaveNote} reweave={reweaveCtrl} weaving={weavingCtrl} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} regroupRevision={regroupRevision} />}</Loaded>
     </Frame>
     <JumpBanner jump={jump} />
   </View>;
@@ -505,7 +581,7 @@ function StandaloneHeader({ map, onOpen }: { map: SessionMap | undefined; onOpen
 }
 
 /** Standalone full-width workspace layout: Outline timeline in main column, Overview & session context in side rail. */
-function StandaloneMapBody({ map, topics, selectedTopic, onSelectTopic, outlineHeader, reweaveNote, reweave, weaving, chapterGroups, liveChildren, jump }: {
+function StandaloneMapBody({ map, topics, selectedTopic, onSelectTopic, outlineHeader, reweaveNote, reweave, weaving, chapterGroups, liveChildren, jump, regroupRevision = 0 }: {
   map: SessionMap;
   topics: readonly ChapterTopic[];
   selectedTopic: string | null;
@@ -517,6 +593,7 @@ function StandaloneMapBody({ map, topics, selectedTopic, onSelectTopic, outlineH
   chapterGroups: ReadonlyArray<{ chapter: Chapter; children: readonly RoadmapChild[] }>;
   liveChildren: readonly RoadmapChild[];
   jump: JumpController;
+  regroupRevision?: number;
 }): ReactElement {
   const { openScreen, theme: { colors } } = useBase();
   const isDesktop = useLayout() === 'desktop';
@@ -562,7 +639,7 @@ function StandaloneMapBody({ map, topics, selectedTopic, onSelectTopic, outlineH
       paddingHorizontal: isDesktop ? 18 : 14,
       paddingVertical: 14,
     }}>
-      <Roadmap map={map} topics={topics} selectedTopic={selectedTopic} onSelectTopic={onSelectTopic} outlineHeader={outlineHeader} reweaveNote={reweaveNote} reweave={reweave} weaving={weaving} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} standalone />
+      <Roadmap map={map} topics={topics} selectedTopic={selectedTopic} onSelectTopic={onSelectTopic} outlineHeader={outlineHeader} reweaveNote={reweaveNote} reweave={reweave} weaving={weaving} chapterGroups={chapterGroups} liveChildren={liveChildren} jump={jump} regroupRevision={regroupRevision} standalone />
     </View>
   );
 
@@ -828,7 +905,8 @@ function TopicFilterStrip({
 }
 
 /**
- * Header of the Outline section: `OUTLINE` eyebrow + `Re-weave` action + topic filter tags + item legend.
+ * Header of the Outline section: `OUTLINE` eyebrow + `Regroup` (for long outlines) & `Re-weave` actions +
+ * topic filter tags + item legend.
  * Pinned directly above the scrollable timeline in Explorer mode so topic filtering and legend stay together.
  */
 function OutlineHeader({
@@ -840,6 +918,7 @@ function OutlineHeader({
   onSelectTopic,
   legendItems,
   reweave,
+  regroup,
   weaving,
   pinned,
 }: {
@@ -851,55 +930,112 @@ function OutlineHeader({
   onSelectTopic(key: string | null): void;
   legendItems: readonly RoadmapChild[];
   reweave: ReweaveController;
+  regroup: RegroupController;
   weaving: WeavingController;
   pinned: boolean;
 }): ReactElement {
   const { openSettings, theme: { colors } } = useBase();
   const [reweaveHover, setReweaveHover] = useState(false);
-  const actionLabel = reweave.isBusy ? 'Weaving…' : hasChapters ? 'Re-weave' : 'Weave now';
-  const actionError = reweave.error ?? weaving.error;
+  const [regroupHover, setRegroupHover] = useState(false);
+  const isBusy = reweave.isBusy || regroup.isBusy || weaving.isBusy;
+  const actionLabel = reweave.isBusy && !regroup.isBusy ? 'Weaving…' : hasChapters ? 'Re-weave' : 'Weave now';
+  const regroupLabel = regroup.isBusy ? 'Regrouping…' : 'Regroup';
+  const actionError = regroup.error ?? reweave.error ?? weaving.error;
+  const showRegroupBanner = regroup.state.status !== 'idle';
+  const showLongHint = regroup.recommend && !showRegroupBanner && reweave.note === null && !weaving.notice && !isBusy;
 
   return (
     <View style={{ gap: 6, paddingTop: pinned ? 10 : 0, paddingBottom: pinned ? 9 : 10 }}>
       <SectionEyebrow
         label="Outline"
         trailing={canWeave ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={hasChapters ? 'Re-weave session map' : 'Weave session map'}
-            disabled={reweave.isBusy || weaving.isBusy}
-            onPress={reweave.trigger}
-            onHoverIn={() => setReweaveHover(true)}
-            onHoverOut={() => setReweaveHover(false)}
-            hitSlop={6}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 4,
-              paddingVertical: 1.5,
-              paddingHorizontal: 6,
-              borderRadius: 5,
-              backgroundColor: reweaveHover ? colors.surface2 : 'transparent',
-              opacity: reweave.isBusy || weaving.isBusy ? 0.55 : pressed ? 0.72 : 1,
-            })}
-          >
-            <Icon name="RefreshCw" size={11} color={reweaveHover ? colors.accent : colors.foregroundMuted} />
-            <Txt size="label" tone={reweaveHover ? 'accent' : 'muted'}>
-              {actionLabel}
-            </Txt>
-          </Pressable>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            {regroup.canShow && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Regroup ${totalChapters} outline chapters into fewer high-level headings`}
+                disabled={isBusy}
+                onPress={regroup.trigger}
+                onHoverIn={() => setRegroupHover(true)}
+                onHoverOut={() => setRegroupHover(false)}
+                hitSlop={6}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingVertical: 1.5,
+                  paddingHorizontal: 6,
+                  borderRadius: 5,
+                  borderWidth: regroup.recommend && !isBusy ? 1 : 0,
+                  borderColor: regroup.recommend && !isBusy ? colors.accent : 'transparent',
+                  backgroundColor: regroupHover ? colors.surface2 : 'transparent',
+                  opacity: isBusy ? 0.55 : pressed ? 0.72 : 1,
+                })}
+              >
+                <Icon name="Layers" size={11} color={regroupHover || (regroup.recommend && !isBusy) ? colors.accent : colors.foregroundMuted} />
+                <Txt size="label" tone={regroupHover || (regroup.recommend && !isBusy) ? 'accent' : 'muted'}>
+                  {regroupLabel}
+                </Txt>
+              </Pressable>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={hasChapters ? 'Re-weave session map' : 'Weave session map'}
+              disabled={isBusy}
+              onPress={reweave.trigger}
+              onHoverIn={() => setReweaveHover(true)}
+              onHoverOut={() => setReweaveHover(false)}
+              hitSlop={6}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                paddingVertical: 1.5,
+                paddingHorizontal: 6,
+                borderRadius: 5,
+                backgroundColor: reweaveHover ? colors.surface2 : 'transparent',
+                opacity: isBusy ? 0.55 : pressed ? 0.72 : 1,
+              })}
+            >
+              <Icon name="RefreshCw" size={11} color={reweaveHover ? colors.accent : colors.foregroundMuted} />
+              <Txt size="label" tone={reweaveHover ? 'accent' : 'muted'}>
+                {actionLabel}
+              </Txt>
+            </Pressable>
+          </View>
         ) : undefined}
       />
-      {reweave.note === 'paused' && (
+      {regroup.state.status === 'regrouping' && (
+        <Txt size="label" tone="accent">
+          {`Regrouping ${regroup.state.baselineCount} chapters into higher-level headings…`}
+        </Txt>
+      )}
+      {regroup.state.status === 'paused' && (
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+          <Txt size="label" tone="warning">Regroup paused — context weaving is paused.</Txt>
+          <LinkButton label="Resume" onPress={() => weaving.run('resume')} />
+        </View>
+      )}
+      {regroup.state.status === 'done' && (
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+          <Txt size="label" tone="accent">
+            {`Regrouped ${regroup.state.fromCount} → ${regroup.state.toCount} chapters.`}
+          </Txt>
+          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss regroup confirmation" hitSlop={6} onPress={regroup.dismiss}>
+            <Txt size="label" tone="muted">×</Txt>
+          </Pressable>
+        </View>
+      )}
+      {!showRegroupBanner && reweave.note === 'paused' && (
         <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
           <Txt size="label" tone="warning">Queued — context weaving is paused.</Txt>
           <LinkButton label="Resume" onPress={() => weaving.run('resume')} />
         </View>
       )}
-      {reweave.note === 'weaving' && (
+      {!showRegroupBanner && reweave.note === 'weaving' && (
         <Txt size="label" tone="accent">Weaving fresh chapters…</Txt>
       )}
-      {reweave.note === null && weaving.notice && (
+      {!showRegroupBanner && reweave.note === null && weaving.notice && (
         <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', columnGap: 8, rowGap: 3 }}>
           <Txt size="label" tone={weaving.notice.tone} style={{ flexShrink: 1 }}>
             {weaving.notice.state === 'weaving' || weaving.notice.state === 'queued'
@@ -914,6 +1050,29 @@ function OutlineHeader({
               }}
             />
           )}
+        </View>
+      )}
+      {showLongHint && (
+        <View style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          columnGap: 8,
+          rowGap: 3,
+          paddingVertical: 5,
+          paddingHorizontal: 8,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+        }}>
+          <Txt size="label" tone="muted" style={{ flex: 1, minWidth: 140 }}>
+            {`Long outline (${totalChapters} chapters) — compress into coarser headings?`}
+          </Txt>
+          <LinkButton label="Regroup" onPress={regroup.trigger} />
+          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss long outline hint" hitSlop={6} onPress={regroup.dismiss}>
+            <Txt size="label" tone="muted">×</Txt>
+          </Pressable>
         </View>
       )}
       {actionError && (
@@ -931,7 +1090,7 @@ function OutlineHeader({
 /**
  * Outline section body: 3-level chronological timeline (chapters -> LLM turn headers -> item anchors).
  */
-function Roadmap({ map, topics, selectedTopic, onSelectTopic, outlineHeader, reweaveNote, reweave, weaving, chapterGroups, liveChildren, jump, standalone = false }: {
+function Roadmap({ map, topics, selectedTopic, onSelectTopic, outlineHeader, reweaveNote, reweave, weaving, chapterGroups, liveChildren, jump, regroupRevision = 0, standalone = false }: {
   map: SessionMap;
   topics: readonly ChapterTopic[];
   selectedTopic: string | null;
@@ -943,12 +1102,17 @@ function Roadmap({ map, topics, selectedTopic, onSelectTopic, outlineHeader, rew
   chapterGroups: ReadonlyArray<{ chapter: Chapter; children: readonly RoadmapChild[] }>;
   liveChildren: readonly RoadmapChild[];
   jump: JumpController;
+  regroupRevision?: number;
   standalone?: boolean;
 }): ReactElement {
   const { openSettings } = useBase();
   const [expandedChapters, setExpandedChapters] = useState<Record<string, boolean>>({});
   const [expandedTurns, setExpandedTurns] = useState<Record<string, boolean>>({});
   const canFilterTopics = topics.length >= 2;
+
+  useEffect(() => {
+    if (regroupRevision > 0) setExpandedChapters({});
+  }, [regroupRevision]);
 
   const turnHeaders = map.turn_headers ?? EMPTY_TURN_HEADERS;
   const visibleChapterGroups = useMemo(

@@ -957,3 +957,62 @@ test('Paseo mode hides disconnected/legacy hosts from Home, Project, and Overvie
     expect.objectContaining({ id: 'paseo-mbp', machine: 'eason-mbp', state: 'ok', last_sync: nowIso, serverId: 'srv_mbp', mode: 'client_push' }),
   ]);
 });
+
+test('board.session-maps regroup queues on scheduler, surfaces queued/failed state, and rejects when disabled or host-paused', async () => {
+  const prioritizeRegroupSessionMap = vi.fn(() => true);
+  const requestManualWeave = vi.fn();
+  const baseActivity = {
+    enabled: true,
+    weavingMode: 'auto' as const,
+    activeKind: null as 'map' | null,
+    activeSessionKey: null as string | null,
+    activeProjectId: null,
+    aheadReviews: 0,
+    aheadCurates: 0,
+    aheadRealtimeDigests: 0,
+    aheadModules: 0,
+    aheadBackfillDigests: 0,
+    pausedUntil: null,
+    pauseReason: null,
+    lastError: null,
+    pendingRegroupKeys: [] as string[],
+    regroupErrors: {} as Record<string, string>,
+  };
+  let activity = { ...baseActivity };
+  let activeScheduler: typeof scheduler | undefined = {
+    ...scheduler,
+    prioritizeRegroupSessionMap,
+    requestManualWeave,
+    getWeavingMode: () => 'auto' as const,
+  } as unknown as typeof scheduler;
+
+  const customHandle = vi.fn();
+  registerBase({ handle: customHandle }, {
+    center: async () => ({ db: center.db, feed, sources: { config, startedAt: center.now } }),
+    writer: async () => ({ db: center.db, deps, scheduler: activeScheduler }),
+    now: () => center.now,
+    whenReady: () => () => {},
+    schedulerActivity: () => activity,
+  });
+  const callCustom = async (name: string, input: object = {}) => {
+    const fullName = name.startsWith('board.') ? name : 'base.' + name;
+    const [contract, invoke] = customHandle.mock.calls.find(([rpc]) => rpc.name === fullName)!;
+    return contract.output.parse(await invoke(contract.input.parse(input)));
+  };
+
+  // Queues regroup cleanly on the scheduler.
+  const res = await callCustom('board.session-maps', { action: 'regroup', session: address });
+  expect(res.changed).toBe(1);
+  expect(prioritizeRegroupSessionMap).toHaveBeenCalledWith(KEY);
+  expect(requestManualWeave).toHaveBeenCalledTimes(1);
+
+  // Surfaces queued and failed regroup states in base.session-map.
+  activity = { ...baseActivity, pendingRegroupKeys: [KEY] };
+  expect((await callCustom('session-map', { session: address })).value.weaving).toEqual({ state: 'queued', ahead: 0 });
+  activity = { ...baseActivity, regroupErrors: { [KEY]: '大纲压缩失败：bad_output' } };
+  expect((await callCustom('session-map', { session: address })).value.weaving).toEqual({ state: 'failed', last_error: '大纲压缩失败：bad_output' });
+
+  // Rejects cleanly when analysis model/scheduler is disabled.
+  activeScheduler = undefined;
+  await expect(callCustom('board.session-maps', { action: 'regroup', session: address })).rejects.toThrow(/Settings → Models/i);
+});

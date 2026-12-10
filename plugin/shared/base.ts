@@ -356,6 +356,7 @@ export const boardSessionMaps = defineRpc({
     z.strictObject({ action: z.literal('set_language'), language: mapLanguage }),
     z.strictObject({ action: z.literal('resume') }),
     z.strictObject({ action: z.literal('reweave'), session: id }),
+    z.strictObject({ action: z.literal('regroup'), session: id }),
     z.strictObject({ action: z.literal('set_host_paused'), host: text.trim().min(1), paused: z.boolean() }),
     z.strictObject({ action: z.literal('purge_offline_host'), host: text.trim().min(1) }),
   ]),

@@ -124,7 +124,9 @@ function sessionMapWeavingStatus(
     .get(sessionKey) as { machine: string | null; due_since: string | null; failures: number | null } | undefined;
   const failures = row?.failures ?? 0;
   const isDue = row?.due_since !== null && row?.due_since !== undefined;
-  const needsMap = map.chapters.length === 0 || map.turns_behind > 0 || isDue;
+  const isRegroupQueued = Boolean(activity.pendingRegroupKeys?.includes(sessionKey));
+  const regroupError = activity.regroupErrors?.[sessionKey];
+  const needsMap = map.chapters.length === 0 || map.turns_behind > 0 || isDue || isRegroupQueued;
 
   if (map.turns === 0) {
     const source = db
@@ -145,6 +147,10 @@ function sessionMapWeavingStatus(
 
   if ((activity.activeKind === 'map' || activity.activeKind === 'turn_headers') && activity.activeSessionKey === sessionKey) {
     return { state: 'weaving' };
+  }
+
+  if (regroupError) {
+    return { state: 'failed', last_error: regroupError };
   }
 
   if (failures >= MAP_MAX_FAILURES) {
@@ -171,7 +177,7 @@ function sessionMapWeavingStatus(
     };
   }
 
-  if (isDue) {
+  if (isDue || isRegroupQueued) {
     const busyElsewhere = activity.activeKind !== null && activity.activeSessionKey !== sessionKey;
     return {
       state: 'queued',
@@ -536,6 +542,21 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
         scheduler?.prioritizeSessionMap?.(key);
         scheduler?.prioritizeTurnHeaders?.(key);
         scheduler?.requestManualWeave?.();
+      }
+    } else if (request.action === 'regroup') {
+      const parsed = parseAddress(request.session);
+      if (parsed.kind !== 'session') throw new ContextAddressError('Expected a session address');
+      const key = mergeTarget(db, resolveSession(db, parsed.session).key);
+      if (!scheduler) {
+        throw new Error('Enable an analysis model in Settings → Models before regrouping.');
+      }
+      const sessionRow = db.prepare('SELECT machine FROM sessions WHERE key=?').get(key) as { machine: string | null } | undefined;
+      if (isHostWeavingPaused(db, sessionRow?.machine)) {
+        throw new Error(`Weaving is paused for ${normalizeHostKey(sessionRow?.machine)}. Resume it in Settings → Sources first.`);
+      }
+      if (scheduler.prioritizeRegroupSessionMap?.(key)) {
+        changed = 1;
+        scheduler.requestManualWeave?.();
       }
     } else if (request.action === 'set_host_paused') {
       const wasPaused = isHostWeavingPaused(db, request.host);

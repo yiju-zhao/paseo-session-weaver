@@ -4,8 +4,8 @@ import type { DomainDeps } from '../domain/types.ts';
 import type { SessionRow } from '../server/sessions-repo.ts';
 import { sessionEffectiveStatus } from '../server/sources-repo.ts';
 import {
-  closeEndedChapters, isHostWeavingPaused, MAP_MAX_FAILURES, normalizeHostKey, pickSessionMap, pickUntitledMaps,
-  readPausedWeavingHosts, requestSessionMapNow, runSessionMap, runTitleBackfill,
+  canRegroupSessionMap, closeEndedChapters, isHostWeavingPaused, MAP_MAX_FAILURES, normalizeHostKey, pickSessionMap,
+  pickUntitledMaps, readPausedWeavingHosts, requestSessionMapNow, runRegroupSessionMap, runSessionMap, runTitleBackfill,
 } from './chapters.ts';
 import { pickCurateBatch, runCurate } from './curate.ts';
 import { MIN_DIGEST_CHARS, nextWindow, runDigest, skipWindow } from './digest.ts';
@@ -78,6 +78,10 @@ export type SchedulerActivity = {
   pausedUntil: string | null;
   pauseReason: string | null;
   lastError: string | null;
+  /** Session keys currently queued for a user-triggered outline regroup (server-internal; not sent on the wire). */
+  pendingRegroupKeys?: readonly string[];
+  /** Most recent non-pausing regroup failure per session key (cleared on retry, reweave, or regroup success). */
+  regroupErrors?: Readonly<Record<string, string>>;
 };
 
 /** Reported when the background understanding scheduler is disabled. */
@@ -138,6 +142,7 @@ type Work =
   | { kind: 'curate'; ids: number[]; now: number }
   | { kind: 'digest'; window: DigestWindow; now: number }
   | { kind: 'map'; key: string }
+  | { kind: 'regroup'; key: string }
   | { kind: 'turn_headers'; key: string; now: number }
   | { kind: 'module'; job: ModuleJob; now: number }
   | { kind: 'restage'; ids: string[]; now: number }
@@ -180,7 +185,9 @@ export class Scheduler {
   private readonly fillModules: boolean;
   private readonly summarizeTurns: boolean;
   private readonly priorityMaps = new Set<string>();
+  private readonly priorityRegroups = new Set<string>();
   private readonly priorityTurnHeaders = new Set<string>();
+  private readonly regroupErrors = new Map<string, string>();
 
   private inFlight: Promise<TickResult> | null = null;
   private running: 'digest' | 'curate' | 'restage' | null = null;
@@ -330,6 +337,11 @@ export class Scheduler {
           else if (work.kind === 'restage') this.restageFailed(work.now, work.ids, 'other', message);
           else if (work.kind === 'review') reviewFailure(this.db,this.deps.now(),work.job,message,true);
           else if (work.kind === 'map') this.db.prepare('UPDATE session_maps SET failures=failures+1 WHERE session_key=?').run(work.key);
+          else if (work.kind === 'regroup') {
+            this.priorityRegroups.delete(work.key);
+            this.regroupErrors.set(work.key, message);
+            this.lastMapError = `大纲压缩出错（${work.key}）：${message}`;
+          }
           else if (work.kind === 'turn_headers') this.turnHeadersFailed(work.now, work.key, 'other', message);
           else if (work.kind === 'module') this.moduleFailed(work.now, work.job, 'other', message);
           else this.digestFailed(work.now, work.window, 'other', message);
@@ -367,6 +379,7 @@ export class Scheduler {
     if (this.weavingMode === 'paused') return false;
     if (this.pausedUntil !== null && now < this.pausedUntil) return false;
     try {
+      if (this.pickPriorityRegroupSession() !== null) return true;
       if (this.pickPriorityMapSession() !== null) return true;
       if (this.pickPriorityTurnHeaderSession(now) !== null) return true;
       if (this.manualWeaveRequested) {
@@ -398,6 +411,7 @@ export class Scheduler {
 
   /** Queues and prioritizes generating/updating a session's Overview + chapters when the user opens its Session Map. */
   prioritizeSessionMap(sessionKey: string): void {
+    this.regroupErrors.delete(sessionKey);
     if (!requestSessionMapNow(this.db, this.deps.now(), sessionKey)) return;
     if (!this.priorityMaps.has(sessionKey)) {
       if (this.priorityMaps.size >= 20) {
@@ -407,6 +421,21 @@ export class Scheduler {
       this.priorityMaps.add(sessionKey);
     }
     if (this.timer !== null) queueMicrotask(() => void this.tick());
+  }
+
+  /** Queues a user-requested non-destructive outline regroup for a long session at top priority. */
+  prioritizeRegroupSessionMap(sessionKey: string): boolean {
+    if (!canRegroupSessionMap(this.db, sessionKey)) return false;
+    this.regroupErrors.delete(sessionKey);
+    if (!this.priorityRegroups.has(sessionKey)) {
+      if (this.priorityRegroups.size >= 20) {
+        const oldest = this.priorityRegroups.values().next().value;
+        if (oldest !== undefined) this.priorityRegroups.delete(oldest);
+      }
+      this.priorityRegroups.add(sessionKey);
+    }
+    if (this.timer !== null) queueMicrotask(() => void this.tick());
+    return true;
   }
 
   /** Prioritizes generating missing/stale LLM turn headers for a session whose Session Map was just opened. */
@@ -440,6 +469,7 @@ export class Scheduler {
     this.lastError = null;
     this.lastErrorRecovery = null;
     this.lastMapError = null;
+    this.regroupErrors.clear();
     this.pausedUntil = null;
     this.pauseReason = null;
     this.backoffMs = BACKOFF_START_MS;
@@ -502,9 +532,9 @@ export class Scheduler {
         : 0;
     const counts = this.readChunkCounts(now);
     const work = this.work;
-    const activeKind: ActiveWorkKind | null = work?.kind ?? null;
+    const activeKind: ActiveWorkKind | null = work?.kind === 'regroup' ? 'map' : (work?.kind ?? null);
     const activeSessionKey =
-      work?.kind === 'map' || work?.kind === 'turn_headers'
+      work?.kind === 'map' || work?.kind === 'regroup' || work?.kind === 'turn_headers'
         ? work.key
         : work?.kind === 'digest'
           ? work.window.sessionKey
@@ -529,6 +559,8 @@ export class Scheduler {
       pausedUntil: paused ? new Date(this.pausedUntil!).toISOString() : null,
       pauseReason: paused ? this.pauseReason : null,
       lastError: this.lastMapError,
+      ...(this.priorityRegroups.size > 0 ? { pendingRegroupKeys: [...this.priorityRegroups] } : {}),
+      ...(this.regroupErrors.size > 0 ? { regroupErrors: Object.fromEntries(this.regroupErrors) } : {}),
     };
   }
 
@@ -580,6 +612,9 @@ export class Scheduler {
     if (this.sync !== null && this.syncDone(this.sync, now)) this.sync = null;
 
     if (this.weavingMode === 'on_demand') {
+      const priorityRegroup = this.pickPriorityRegroupSession();
+      if (priorityRegroup !== null) return this.regroupSessionMap(now, priorityRegroup);
+
       const priorityMap = this.pickPriorityMapSession();
       if (priorityMap !== null) return this.sessionMap(now, priorityMap, true);
 
@@ -605,8 +640,11 @@ export class Scheduler {
       return 'idle';
     }
 
-    // User-viewed Session Maps & their turn headers jump straight to the front so an open Map never waits behind
-    // background reviews, curations, or historical digests.
+    // User-viewed Session Maps, regroup requests & turn headers jump straight to the front so an open Map never waits
+    // behind background reviews, curations, or historical digests.
+    const priorityRegroup = this.pickPriorityRegroupSession();
+    if (priorityRegroup !== null) return this.regroupSessionMap(now, priorityRegroup);
+
     const priorityMap = this.pickPriorityMapSession();
     if (priorityMap !== null) return this.sessionMap(now, priorityMap, true);
 
@@ -694,6 +732,42 @@ export class Scheduler {
     if (isPausing(result.kind) && !result.partial) return this.pause(now,result.kind);
     reviewFailure(this.db,this.deps.now(),job,result.message,result.partial || result.kind==='refused');
     return isPausing(result.kind) ? this.pause(now,result.kind) : 'skipped';
+  }
+
+  private pickPriorityRegroupSession(): string | null {
+    for (const key of [...this.priorityRegroups]) {
+      if (!canRegroupSessionMap(this.db, key)) {
+        this.priorityRegroups.delete(key);
+        continue;
+      }
+      return key;
+    }
+    return null;
+  }
+
+  private async regroupSessionMap(now: number, key: string): Promise<TickResult> {
+    this.work = { kind: 'regroup', key };
+    this.running = 'digest';
+    const outcome = await runRegroupSessionMap(this.db, this.deps, this.runner, key, { model: this.modelsOf().digest });
+    if (outcome.status === 'regrouped') {
+      this.backoffMs = BACKOFF_START_MS;
+      this.lastMapError = null;
+      this.regroupErrors.delete(key);
+      this.priorityRegroups.delete(key);
+      this.recovered({ kind: 'digest', key });
+      return 'mapped';
+    }
+    if (outcome.status === 'skipped') {
+      this.priorityRegroups.delete(key);
+      return 'skipped';
+    }
+    if (isPausing(outcome.kind)) return this.pause(now, outcome.kind);
+    this.priorityRegroups.delete(key);
+    const message = `大纲压缩失败（${key}，${outcome.kind}）：${outcome.message}`;
+    this.regroupErrors.set(key, message);
+    this.lastMapError = message;
+    this.setLastError(message, { kind: 'digest', key });
+    return 'skipped';
   }
 
   private pickPriorityMapSession(): string | null {
