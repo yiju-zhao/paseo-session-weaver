@@ -1,3 +1,9 @@
+**December 10, 2026 · v0.2.12 — One-Click Regroup Outline, Unified Host Badges & Multi-Host Setup Guide**
+
+- **One-Click Regroup Outline for Long Sessions**: Added a **Regroup** action in the Session Map **Outline** header (shown at 8+ chapters and highlighted with a dismissible suggestion bar at 24+ chapters) that merges long, fragmented Level-1 chapter timelines (such as 100+ chapter sessions) into fewer, coarser milestone headings in a single non-destructive LLM pass—preserving every Level-2 turn header, Level-3 chat jump anchor, and mid-flight trailing chapter, while leaving existing chapters untouched on failure.
+- **Unified Host Role & Status Badges in Settings → Sources**: Split host badges consistently into connection role (`This host`, `Paired`, `Client push`) alongside the live status dot (`Online`), so directly paired daemons and Client Mode push companions read cleanly at a glance.
+- **Clearer Multi-Host Selection Guide (Direct Pull vs Client Mode)**: Updated the interactive Setup Guide, Tour, Home Quick Guide (EN/ZH), and READMEs with a side-by-side comparison explaining when to use zero-install direct pull (`Paired`, best for always-on servers), Client Mode auto-push (`Client push`, best for laptops and native composer `Map` pills), or both together (automatically deduplicated via `collected_by_primary`).
+
 **December 9, 2026 · v0.2.11 — Native Ask Steward Workbench, First-Principles Settings & Connected-Only Paseo Hosts**
 
 - **Native Ask Steward Workbench & Paseo History**: Replaced the timeline hook with a native, persistent Ask Steward workbench that docks across Dashboard navigation, runs Steward agents in the background (excluded from session collection), restores Paseo-backed chat history with live streaming/tool status and inline permission approvals, and adds richer interactive tables, tabs, charts, and flow rendering.
