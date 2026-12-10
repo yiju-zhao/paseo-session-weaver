@@ -76,10 +76,10 @@ paseo plugin reload task-manager
 - **数据库与状态**：`$XDG_STATE_HOME/paseo-task-manager/<serverId>/task-manager.db`（默认 `~/.local/state/...`），配套 `database.json` 身份校验、各来源采集检查点/outbox 与 `onboarding.json`。
 
 ### Host Mode、直连拉取与 Client Mode 选型
-- **Host Mode（主中心）**：在 1 台常开主机运行唯一 SQLite 数据库、HTTP/SSE 服务、MCP 端点与后台理解流水线。在 **Settings → System** 开启 **Accept client hosts** 后监听 `0.0.0.0`，可一键复制 `sw-pair://` 配对码。
+- **Host Mode（主中心）**：在 1 台常开主机运行唯一 SQLite 数据库、HTTPS/SSE 服务、MCP 端点与后台理解流水线。在 **Settings → System** 开启 **Accept client hosts** 后自动在 `0.0.0.0` 上以 HTTPS（TLS 1.2+ 本地持久化自签证书）监听，并可一键复制含证书指纹的 `sw-pair://` 配对码。
 - **直连拉取（`Paired`）**：适合常开服务器/GPU 机，在主中心 **Settings → Sources** 配对目标 Paseo daemon 并开启采集即可，**对方无需安装插件**（零插件维护成本）；如需在对方聊天框看到原生 `Map` 按钮，再加装插件切到 Client Mode 即可。
-- **Client Mode（`Client push` 伴侣端）**：适合笔记本与日常开发机，不启动本地 SQLite 与模型任务，零重复 Token 消耗；通过 `sw-pair://` 单向接入主中心（免反向配对），在本机提供原生 `Map` 按钮与 `Project Brief` 并自动隐藏重复侧栏。当主中心未直连拉取本机时自动推送会话；若主中心已直连勾选了本机，则自动协商为 `collected_by_primary`，保持直连拉取且不重复推送。
-- **传输说明**：多机直连采用带 Bearer 鉴权的 `http://`，跨不可信网络时请通过 **Tailscale** 等加密私网连接。
+- **Client Mode（`Client push` 伴侣端）**：适合笔记本与日常开发机，不启动本地 SQLite 与模型任务，零重复 Token 消耗；通过 `sw-pair://` 以 HTTPS 单向接入主中心（免反向配对），在本机提供原生 `Map` 按钮与 `Project Brief` 并自动隐藏重复侧栏。当主中心未直连拉取本机时自动推送会话；若主中心已直连勾选了本机，则自动协商为 `collected_by_primary`，保持直连拉取且不重复推送。
+- **传输说明**：多机配对与推送默认使用带 Bearer 鉴权的 **HTTPS（TLS 1.2+）** 并在 `sw-pair://` 中固定证书 SHA-256 指纹（非本机回环地址一律拒绝明文 `http://`）；也兼容 Tailscale Serve / Caddy / Nginx 等标准 CA 证书 HTTPS 代理。
 
 ### 导入历史对话
 - **Import past conversations** 默认关闭（关闭与归档会话仅同步元数据）。

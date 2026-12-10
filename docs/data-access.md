@@ -6,7 +6,8 @@ Session Weaver runs locally inside your Paseo daemon account. This page describe
 
 - **Configuration & secrets** (`~/.config/paseo-task-manager/<server-id>/`):
   - `config.json` (`0600`): local center listen address (defaults to `127.0.0.1`), port (`7718`), and generated administrator `userToken` / `mcpToken`.
-  - `remote-center.json` (`0600`, Client Mode only): primary center URL and bearer token. A saved bearer token is only reused when the normalized target URL matches the saved center URL.
+  - `remote-center.json` (`0600`, Client Mode only): primary center `https://` URL, bearer token, and optional pinned TLS certificate SHA-256 fingerprint (`certSha256`). Saved tokens and pins are only reused when the normalized target URL matches the saved center URL.
+  - `tls/key.pem` & `tls/cert.pem` (`0700` dir, `0600` files, Host Mode network pairing only): locally generated self-signed ECDSA P-256 X.509 v3 certificate used to serve HTTPS (TLS 1.2+) whenever **Accept client hosts** is enabled.
   - `secrets/` (`0600` per file): optional direct-provider API keys or Claude Code setup token (never stored in SQLite or returned in full to clients; only the last four characters are displayed).
 - **State & database** (`~/.local/state/paseo-task-manager/<server-id>/`):
   - `task-manager.db`: SQLite database holding session metadata, normalized conversation turns, bounded tool details, Session Maps, projects, decisions, and review history.
@@ -23,7 +24,7 @@ Session Weaver runs locally inside your Paseo daemon account. This page describe
 
 ## Network connections
 
-- **Local center HTTP/SSE**: Listens on `127.0.0.1:7718` by default. All read and write routes require administrator authentication (browser session cookie or bearer `userToken`). Turning on **Accept client hosts** in **Settings → System** switches listening to `0.0.0.0` so paired Client Mode hosts can connect over your LAN or Tailscale. Because pairing uses `http://`, use Tailscale or another encrypted overlay across untrusted networks.
+- **Local center HTTPS/SSE**: Listens on `127.0.0.1:7718` (loopback HTTP) by default. All read and write routes require administrator authentication (browser session cookie or bearer `userToken`). Turning on **Accept client hosts** in **Settings → System** switches listening to `0.0.0.0` over **HTTPS (TLS 1.2+)** using a locally persisted self-signed ECDSA P-256 certificate, and embeds the `https://` URL, bearer token, and certificate SHA-256 fingerprint into the one-click `sw-pair://` code. Client Mode enforces `https://` for all non-loopback hosts (rejecting plain `http://`), verifies pinned SHA-256 fingerprints during the TLS handshake before sending any HTTP headers or bearer token, and also supports standard CA-verified HTTPS endpoints (such as Tailscale Serve, Caddy, or Nginx).
 - **Model providers**: Conversation excerpts are sent only to the model providers you enable and assign under **Settings → Models** (`Paseo`, `Anthropic`, `OpenAI`, `Gemini`, `OpenRouter`, or your `Custom endpoint`). Model connection tests send a single synthetic token tool call (`read_probe`) to the specific model you test.
 - **External links**: Clicking **Report** under **Settings → General → Help** or the GitHub releases link inside **Release notes** opens GitHub in your browser.
 

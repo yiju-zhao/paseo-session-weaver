@@ -49,6 +49,7 @@ export const remoteCenterConfig = defineRpc({
     pairingCode: z.string().optional(),
     url: z.string().optional(),
     token: z.string().optional(),
+    certSha256: z.string().optional(),
     allowNetwork: z.boolean().optional(),
   }),
   output: z.object({
@@ -56,6 +57,7 @@ export const remoteCenterConfig = defineRpc({
     remoteUrl: z.string(),
     hasRemoteToken: z.boolean(),
     remoteTokenLast4: z.string().nullable(),
+    remoteCertPinned: z.boolean().optional(),
     remoteConnected: z.boolean(),
     remoteServerId: z.string().nullable(),
     remoteError: z.string(),
@@ -63,6 +65,7 @@ export const remoteCenterConfig = defineRpc({
     localListen: z.string().nullable(),
     localPort: z.number().nullable(),
     localTokenLast4: z.string().nullable(),
+    localCertFingerprint: z.string().nullable().optional(),
     localToken: z.string().nullable().optional(),
     suggestedLocalUrl: z.string().nullable().optional(),
     pairingCode: z.string().nullable().optional(),

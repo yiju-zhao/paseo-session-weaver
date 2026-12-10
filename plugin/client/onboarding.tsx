@@ -436,6 +436,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
   const [pairingCode, setPairingCode] = useState('');
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
+  const [certSha256, setCertSha256] = useState('');
 
   const { state, busy, error, notice } = remote;
   const seededUrl = useRef(false);
@@ -447,7 +448,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
   }, [state]);
 
   const connected = state?.mode === 'remote' && state.remoteConnected;
-  const draft = { manual, pairingCode, url, token };
+  const draft = { manual, pairingCode, url, token, certSha256 };
   const canSubmit = canSubmitRemoteDraft({ ...draft, isConnectedClient: state?.mode === 'remote', savedRemoteUrl: state?.remoteUrl });
 
   async function runTest() {
@@ -462,6 +463,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
     if (!next) return;
     setPairingCode('');
     setToken('');
+    setCertSha256('');
     remote.setNotice(t('pairConnected', { target: next.remoteUrl }));
   }
 
@@ -524,7 +526,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
                 accessibilityLabel={t('pairUrlLabel')}
                 value={url}
                 onChangeText={setUrl}
-                placeholder="http://100.x.y.z:7718"
+                placeholder="https://100.x.y.z:7718"
                 placeholderTextColor={colors.foregroundMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -541,6 +543,20 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
                 placeholder="Bearer token"
                 placeholderTextColor={colors.foregroundMuted}
                 secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!busy}
+                style={inputStyle}
+              />
+            </View>
+            <View style={{ gap: 5 }}>
+              <Text style={{ fontSize: 13, fontWeight: '500', color: colors.foreground }}>{t('pairFingerprintLabel')}</Text>
+              <TextInput
+                accessibilityLabel={t('pairFingerprintLabel')}
+                value={certSha256}
+                onChangeText={setCertSha256}
+                placeholder={t('pairFingerprintPlaceholder')}
+                placeholderTextColor={colors.foregroundMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
                 editable={!busy}

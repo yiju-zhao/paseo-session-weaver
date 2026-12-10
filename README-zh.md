@@ -156,14 +156,14 @@ Paseo 从 **0.19.0** 开始将配置键名统一为 `daemon.tools.enabled`，不
 1. 在 **Host Mode** 机器打开 **Settings → System**，开启 **Accept client hosts**，点击 **Copy pairing code** 复制一键 **`sw-pair://`** 配对码。
 2. 在辅助机器安装 Session Weaver 后，在向导或 **Settings → General → Operating mode** 切换到 **Client Mode**，粘贴配对码并点击 **Connect** 即可（重复侧栏会自动隐藏）。
 
-> **网络安全提示**：配对码内含主中心的 Bearer `userToken`，默认连接使用 `http://`。在普通局域网上不经加密传输，跨不可信网络配对时请使用 **Tailscale** 等加密私网。
+> **网络安全**：开启 **Accept client hosts** 后，主中心会自动切换为 **HTTPS（TLS 1.2+）** 并持久化本机自签 ECDSA P-256 证书（`0600` 权限）。`sw-pair://` 配对码内含 `https://` 地址、Bearer `userToken` 与证书 SHA-256 指纹，Client Mode 会在 TLS 握手阶段校验固定指纹后才发送任何请求头或 Token；非本机回环地址一律禁止明文 `http://`，同时也兼容 Tailscale Serve / Caddy / Nginx 等标准 CA 证书 HTTPS 反向代理。
 
 ---
 
 ## 数据访问与安全边界
 
 - **本地优先存储**：Host Mode 下，会话元数据、对话正文和有上限限制的工具详情均保存在本地 SQLite 数据库（`~/.local/state/paseo-task-manager/<serverId>/`），配置与 `0600` 权限密钥文件位于 `~/.config/paseo-task-manager/<serverId>/`。
-- **接口鉴权**：本地中心默认仅监听 `127.0.0.1`（在 **Settings → System** 开启 **Accept client hosts** 后才监听局域网网卡），所有 HTTP 读写接口均要求管理员认证（Bearer `userToken` 或登录会话 Cookie）。
+- **HTTPS 加密传输与接口鉴权**：本地中心默认仅监听 `127.0.0.1` 回环；在 **Settings → System** 开启 **Accept client hosts** 后自动启用 **HTTPS（TLS 1.2+）** 与本机自签证书，并在 `sw-pair://` 配对码中固定证书 SHA-256 指纹（Client Mode 拒绝所有非回环明文 `http://`）。全部读写接口均要求管理员认证（Bearer `userToken` 或登录会话 Cookie）。
 - **被动采集**：采集过程不会向正在运行的 Agent 发送消息，也不会自行产生模型费用；模型调用仅发生在你主动启用的 Provider 上（会将对话节选发送给对应模型服务商）。
 - **受限后台分析与 Steward**：临时 Paseo 分析 Worker 以各 Provider 原生只读或受控安全模式运行（不使用 `full-access` 或无人值守模式，权限请求仅自动放行本任务附带的分析工具、其余全部拒绝），结束后立即归档 Agent 及临时 `analysis` workspace；**Ask Steward** 使用只读项目看板工具，选择 **Claude** 时禁用 Shell 与文件编辑工具且向 Agent 发消息或创建默认模式 Agent 均需用户逐次确认，其他 Steward Provider 则将受控 Paseo 权限模式（Codex `approval_policy: 'on-request'` + 只读沙箱、OpenCode `plan` 模式关闭 `auto_accept` 并拒绝修改/Shell/联网工具、Antigravity `default` 模式）与 Session Weaver 的 `agent.permission.before` 守护钩子结合（自动放行只读看板与目录查询工具、拦截受限工具与越权参数，并将合规协调请求留给用户确认）。
 

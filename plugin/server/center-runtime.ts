@@ -7,6 +7,7 @@ import type { RpcInput, RpcOutput } from '@getpaseo/plugin';
 import { defaultDeps, type DomainDeps } from '../../src/domain/types.ts';
 import { startCenter, type RunningCenter } from '../../src/server/center.ts';
 import type { AppOptions } from '../../src/server/http.ts';
+import { ensureCenterTls } from '../../src/server/tls.ts';
 import { ToolStorage } from '../../src/server/tool-storage.ts';
 import type { CatalogModel } from '../../src/shared/model-settings.ts';
 import type { LlmRunner } from '../../src/understand/llm.ts';
@@ -18,8 +19,8 @@ import {
 import { writeFileAtomic } from './collector/state-store.ts';
 import { DatabaseProblem, openPluginDatabase, pluginConfig } from './database.ts';
 import {
-  clearRemoteCenter, detectPrimaryUrl, encodePairingCode, pingRemoteCenter, readRemoteCenter,
-  resolveRemoteInput, tokenLast4, writeRemoteCenter,
+  clearRemoteCenter, detectPrimaryUrl, encodePairingCode, isLoopbackHostname, pingRemoteCenter,
+  readRemoteCenterState, resolveRemoteInput, tokenLast4, writeRemoteCenter,
   type RemoteCenterSettings,
 } from './remote-center.ts';
 
@@ -78,6 +79,7 @@ export class CenterRuntime {
   private stopped = false;
   private tearingDown = false;
   private remote: RemoteCenterSettings | null;
+  private legacyInsecureRemote: { url: string; error: string } | null = null;
   private remoteEpoch = 0;
   private remoteConnected = false;
   private remoteServerId: string | null = null;
@@ -89,7 +91,16 @@ export class CenterRuntime {
     this.deps = deps;
     this.now = deps.now ?? (() => new Date());
     this.startedAt = this.now();
-    this.remote = readRemoteCenter(deps.paths.configPath);
+    const disk = readRemoteCenterState(deps.paths.configPath);
+    if (disk.status === 'valid') {
+      this.remote = disk.settings;
+    } else if (disk.status === 'insecure_legacy') {
+      this.remote = null;
+      this.legacyInsecureRemote = { url: disk.url, error: disk.error };
+      this.remoteError = disk.error;
+    } else {
+      this.remote = null;
+    }
   }
 
   get remoteCenter(): RemoteCenterSettings | null {
@@ -97,7 +108,7 @@ export class CenterRuntime {
   }
 
   get isRemoteMode(): boolean {
-    return this.remote !== null;
+    return this.remote !== null || this.legacyInsecureRemote !== null;
   }
 
   get isStopped(): boolean {
@@ -105,7 +116,7 @@ export class CenterRuntime {
   }
 
   currentCenter(): RunningCenter | undefined {
-    return this.stopped || this.tearingDown || this.remote ? undefined : this.center;
+    return this.stopped || this.tearingDown || this.isRemoteMode ? undefined : this.center;
   }
 
   currentDb(): DatabaseSync | undefined {
@@ -113,7 +124,7 @@ export class CenterRuntime {
   }
 
   currentLocalCenter(): LocalCenterHandle | null {
-    if (!this.center || !this.config || this.stopped || this.tearingDown || this.remote) return null;
+    if (!this.center || !this.config || this.stopped || this.tearingDown || this.isRemoteMode) return null;
     return {
       db: this.center.db,
       reservedSources: Object.keys(this.config.paseoCollectors ?? {}),
@@ -121,7 +132,7 @@ export class CenterRuntime {
   }
 
   async waitForLocalCenter(): Promise<LocalCenterHandle | null> {
-    if (this.stopped || this.tearingDown || this.remote) return null;
+    if (this.stopped || this.tearingDown || this.isRemoteMode) return null;
     await this.starting;
     return this.currentLocalCenter();
   }
@@ -131,13 +142,15 @@ export class CenterRuntime {
     if (this.remote) {
       this.deps.log(`using remote Session Weaver center at ${this.remote.url}`);
       void this.checkRemote(this.remote);
+    } else if (this.legacyInsecureRemote) {
+      this.deps.log(`blocked legacy plain-HTTP remote center at ${this.legacyInsecureRemote.url}; paste a fresh https:// sw-pair:// code`);
     } else {
       void this.boot();
     }
   }
 
   boot(fresh = false): Promise<void> | undefined {
-    if (this.center || this.stopped || this.remote || this.tearingDown) return;
+    if (this.center || this.stopped || this.isRemoteMode || this.tearingDown) return;
     const loadConfig = this.deps.loadPluginConfig ?? pluginConfig;
     const startCenterImpl = this.deps.startCenter ?? startCenter;
     const openDatabaseImpl = this.deps.openPluginDatabase ?? openPluginDatabase;
@@ -145,9 +158,13 @@ export class CenterRuntime {
     this.starting ??= (async () => {
       const loadedConfig = loadConfig(this.deps.paths);
       this.config = loadedConfig;
+      const configDir = dirname(this.deps.paths.configPath);
+      const listen = loadedConfig.listen ?? LISTEN_ALL;
+      // Non-loopback listening always serves HTTPS using a persisted self-signed certificate so remote traffic is encrypted.
+      const tls = !isLoopbackHostname(listen) ? ensureCenterTls(configDir, this.now()) : undefined;
       const running = await startCenterImpl({
         config: loadedConfig,
-        configDir: dirname(this.deps.paths.configPath),
+        configDir,
         webDir: this.deps.webDir,
         log: this.deps.log,
         upstream: this.deps.upstream,
@@ -159,8 +176,9 @@ export class CenterRuntime {
         toolUsage: () => this.storage?.status(),
         openDatabase: (path) => openDatabaseImpl(this.deps.paths, path, fresh),
         mountExtra: this.deps.mountExtra,
+        ...(tls ? { tls } : {}),
       });
-      if (this.stopped || this.remote || this.tearingDown) {
+      if (this.stopped || this.isRemoteMode || this.tearingDown) {
         await running.stop();
         return;
       }
@@ -172,7 +190,7 @@ export class CenterRuntime {
       this.enforceToolLimit();
     })().catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
-      if (this.stopped || this.remote) {
+      if (this.stopped || this.isRemoteMode) {
         console.error('Center boot cleanup failed', message);
         return;
       }
@@ -195,7 +213,7 @@ export class CenterRuntime {
   }
 
   enforceToolLimit(): void {
-    if (this.settingsReady && !this.stopped && !this.tearingDown && !this.remote) {
+    if (this.settingsReady && !this.stopped && !this.tearingDown && !this.isRemoteMode) {
       void this.storage?.schedule(this.toolLimit).catch((err) => console.error('Tool detail cleanup failed', String(err)));
     }
   }
@@ -203,7 +221,8 @@ export class CenterRuntime {
   private isCurrentRemote(target: RemoteCenterSettings): boolean {
     return this.remote !== null
       && this.remote.url === target.url
-      && this.remote.token === target.token;
+      && this.remote.token === target.token
+      && (this.remote.certSha256 ?? undefined) === (target.certSha256 ?? undefined);
   }
 
   async checkRemote(target: RemoteCenterSettings | null = this.remote): Promise<boolean> {
@@ -250,6 +269,18 @@ export class CenterRuntime {
         };
       }
     }
+    if (this.legacyInsecureRemote) {
+      return {
+        configPath: this.deps.paths.configPath,
+        running: false,
+        reason: this.legacyInsecureRemote.error,
+        canStartFresh: false,
+        mode: 'remote',
+        remoteUrl: this.legacyInsecureRemote.url,
+        remoteConnected: false,
+        remoteServerId: null,
+      };
+    }
     if (action === 'retry' || (action === 'fresh' && this.canStartFresh)) {
       await this.boot(action === 'fresh');
     }
@@ -266,31 +297,33 @@ export class CenterRuntime {
   }
 
   async storageUsage({ previewLimit }: RpcInput<typeof storageState>): Promise<RpcOutput<typeof storageState>> {
-    if (this.remote || this.stopped || this.tearingDown || !this.storage || !this.settingsReady) return null;
+    if (this.isRemoteMode || this.stopped || this.tearingDown || !this.storage || !this.settingsReady) return null;
     const preview = previewLimit === undefined ? undefined : await this.storage.preview(previewLimit);
     return { ...this.storage.status(), preview };
   }
 
   async configureRemote(input: RpcInput<typeof remoteCenterConfig>): Promise<RpcOutput<typeof remoteCenterConfig>> {
-    const { action, pairingCode, url, token, allowNetwork } = input;
+    const { action, pairingCode, url, token, certSha256, allowNetwork } = input;
     switch (action) {
       case 'get':
         if (this.remote) await this.checkRemote(this.remote);
-        else await this.starting;
+        else if (!this.legacyInsecureRemote) await this.starting;
         return this.remoteSnapshot('none');
       case 'reveal_local_token':
-        if (!this.remote) await this.starting;
+        if (!this.isRemoteMode) await this.starting;
         return this.remoteSnapshot('token');
       case 'reveal_pairing':
-        if (!this.remote) await this.starting;
+        if (!this.isRemoteMode) await this.starting;
         return this.remoteSnapshot('pairing');
       case 'test': {
         const candidate = resolveRemoteInput({
           pairingCode,
           url,
           token,
+          certSha256,
           fallbackUrl: this.remote?.url,
           fallbackToken: this.remote?.token,
+          fallbackCertSha256: this.remote?.certSha256,
         });
         const epoch = this.remoteEpoch;
         const ping = this.deps.pingRemoteCenter ?? pingRemoteCenter;
@@ -310,7 +343,7 @@ export class CenterRuntime {
       case 'set_network':
         return this.serializeTransition(() => this.applyNetworkListen(Boolean(allowNetwork)));
       case 'save':
-        return this.serializeTransition(() => this.switchToRemote({ pairingCode, url, token }));
+        return this.serializeTransition(() => this.switchToRemote({ pairingCode, url, token, certSha256 }));
       case 'clear':
         return this.serializeTransition(() => this.switchToLocal());
     }
@@ -320,14 +353,14 @@ export class CenterRuntime {
     return {
       center: async () => {
         await this.starting;
-        if (this.center && this.config && !this.stopped && !this.tearingDown && !this.remote) {
+        if (this.center && this.config && !this.stopped && !this.tearingDown && !this.isRemoteMode) {
           return {
             db: this.center.db,
             feed: this.center.feed,
             sources: this.overviewSources(this.config),
           };
         }
-        return { reason: this.reason || 'The center is not ready yet.' };
+        return { reason: this.legacyInsecureRemote?.error || this.reason || 'The center is not ready yet.' };
       },
       now: this.now,
       whenReady: (listen: () => void) => {
@@ -341,8 +374,8 @@ export class CenterRuntime {
 
   async writeContext() {
     await this.starting;
-    if (!this.center || !this.config || this.stopped || this.tearingDown || this.remote) {
-      throw new Error(this.reason || 'The center is not ready yet.');
+    if (!this.center || !this.config || this.stopped || this.tearingDown || this.isRemoteMode) {
+      throw new Error(this.legacyInsecureRemote?.error || this.reason || 'The center is not ready yet.');
     }
     return {
       ...this.center,
@@ -356,9 +389,11 @@ export class CenterRuntime {
 
   async stewardReadContext() {
     await this.starting;
-    if (!this.center || !this.config || this.stopped || this.tearingDown || this.remote) {
+    if (!this.center || !this.config || this.stopped || this.tearingDown || this.isRemoteMode) {
       throw new Error(
-        this.reason || (this.remote ? 'Ask Steward runs on the primary center host.' : 'The center is not ready yet.'),
+        this.legacyInsecureRemote?.error
+        || this.reason
+        || (this.isRemoteMode ? 'Ask Steward runs on the primary center host.' : 'The center is not ready yet.'),
       );
     }
     return {
@@ -369,11 +404,11 @@ export class CenterRuntime {
   }
 
   async requireRunningCenter(remoteMessage: string): Promise<RunningCenter> {
-    if (this.remote) {
+    if (this.isRemoteMode) {
       throw new Error(remoteMessage);
     }
     await this.starting;
-    if (this.remote) {
+    if (this.isRemoteMode) {
       throw new Error(remoteMessage);
     }
     if (!this.center || this.stopped || this.tearingDown) {
@@ -412,22 +447,25 @@ export class CenterRuntime {
   private remoteSnapshot(reveal: 'none' | 'token' | 'pairing'): RpcOutput<typeof remoteCenterConfig> {
     const localPort = this.center?.port ?? this.config?.port ?? null;
     const localListen = this.config ? (this.config.listen ?? LISTEN_ALL) : null;
-    const suggestedLocalUrl = !this.remote && localPort ? detectPrimaryUrl(localPort, localListen) : null;
+    const localCertFingerprint = !this.isRemoteMode ? (this.center?.tlsFingerprintSha256 ?? null) : null;
+    const suggestedLocalUrl = !this.isRemoteMode && localPort ? detectPrimaryUrl(localPort, localListen) : null;
     const pairingCode = reveal === 'pairing' && suggestedLocalUrl && this.config?.userToken
-      ? encodePairingCode(suggestedLocalUrl, this.config.userToken)
+      ? encodePairingCode(suggestedLocalUrl, this.config.userToken, localCertFingerprint ?? undefined)
       : undefined;
     return {
-      mode: this.remote ? 'remote' : 'local',
-      remoteUrl: this.remote?.url ?? '',
+      mode: this.isRemoteMode ? 'remote' : 'local',
+      remoteUrl: this.remote?.url ?? this.legacyInsecureRemote?.url ?? '',
       hasRemoteToken: Boolean(this.remote?.token),
       remoteTokenLast4: tokenLast4(this.remote?.token),
-      remoteConnected: this.remoteConnected,
-      remoteServerId: this.remoteServerId,
-      remoteError: this.remoteError,
+      remoteCertPinned: Boolean(this.remote?.certSha256),
+      remoteConnected: this.remote ? this.remoteConnected : false,
+      remoteServerId: this.remote ? this.remoteServerId : null,
+      remoteError: this.remote ? this.remoteError : (this.legacyInsecureRemote?.error ?? ''),
       remoteCollectionMode: this.remote ? this.deps.getRemoteCollectionMode() : undefined,
       localListen,
       localPort,
       localTokenLast4: tokenLast4(this.config?.userToken),
+      localCertFingerprint,
       suggestedLocalUrl,
       ...(reveal === 'token' ? { localToken: this.config?.userToken ?? null } : {}),
       ...(reveal === 'pairing' ? { pairingCode: pairingCode ?? null } : {}),
@@ -468,7 +506,7 @@ export class CenterRuntime {
   }
 
   private async applyNetworkListen(allowNetwork: boolean): Promise<RpcOutput<typeof remoteCenterConfig>> {
-    if (this.remote) {
+    if (this.isRemoteMode) {
       throw new Error('Switch back to local center before changing network listening.');
     }
     await this.starting;
@@ -495,13 +533,15 @@ export class CenterRuntime {
     return this.remoteSnapshot('none');
   }
 
-  private async switchToRemote(input: { pairingCode?: string; url?: string; token?: string }): Promise<RpcOutput<typeof remoteCenterConfig>> {
+  private async switchToRemote(input: { pairingCode?: string; url?: string; token?: string; certSha256?: string }): Promise<RpcOutput<typeof remoteCenterConfig>> {
     const candidate = resolveRemoteInput({
       pairingCode: input.pairingCode,
       url: input.url,
       token: input.token,
+      certSha256: input.certSha256,
       fallbackUrl: this.remote?.url,
       fallbackToken: this.remote?.token,
+      fallbackCertSha256: this.remote?.certSha256,
     });
     const ping = this.deps.pingRemoteCenter ?? pingRemoteCenter;
     const res = await ping(candidate);
@@ -512,6 +552,7 @@ export class CenterRuntime {
     const saved = writeRemoteCenter(this.deps.paths.configPath, candidate);
     this.remoteEpoch += 1;
     this.remote = saved;
+    this.legacyInsecureRemote = null;
     this.remoteConnected = true;
     this.remoteServerId = res.serverId;
     this.remoteError = '';
@@ -530,6 +571,7 @@ export class CenterRuntime {
     clearRemoteCenter(this.deps.paths.configPath);
     this.remoteEpoch += 1;
     this.remote = null;
+    this.legacyInsecureRemote = null;
     this.remoteConnected = false;
     this.remoteServerId = null;
     this.remoteError = '';

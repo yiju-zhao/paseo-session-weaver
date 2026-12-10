@@ -1,6 +1,9 @@
 import { chmodSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
+import { isIP } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
+import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import type { Hono, MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { PluginRpcContract, PluginSubscriptionContract } from '@getpaseo/plugin';
@@ -8,6 +11,11 @@ import type { PluginServerContext, PluginSubscriptionContext } from '@getpaseo/p
 import { z } from 'zod';
 
 import { IngestError } from '../../src/server/ingest-repo.ts';
+import {
+  certDerFingerprintSha256,
+  fingerprintsEqual,
+  normalizeCertFingerprint,
+} from '../../src/server/tls.ts';
 import {
   BatchAck, CheckpointResponse, LeaseReleaseResponse, LeaseResponse, SnapshotV2Response, V2Error,
 } from '../../src/shared/ingest-v2.ts';
@@ -17,7 +25,14 @@ import { writeFileAtomic } from './collector/state-store.ts';
 export type RemoteCenterSettings = {
   url: string;
   token: string;
+  /** Optional pinned SHA-256 hex digest of the primary center's self-signed TLS certificate. */
+  certSha256?: string;
 };
+
+export type RemoteCenterDiskState =
+  | { status: 'none' }
+  | { status: 'valid'; settings: RemoteCenterSettings }
+  | { status: 'insecure_legacy'; url: string; error: string };
 
 export type RemotePingResult =
   | { ok: true; serverId: string; version: string }
@@ -26,6 +41,7 @@ export type RemotePingResult =
 const RemoteFileSchema = z.object({
   url: z.string().min(1),
   token: z.string().min(1),
+  certSha256: z.string().min(1).optional(),
 });
 
 const InvokeRequestSchema = z.object({
@@ -70,47 +86,101 @@ const CollectorIngestSchema = z.object({
 const PairingPayloadSchema = z.object({
   u: z.string().min(1),
   t: z.string().min(1),
+  fp: z.string().min(1).optional(),
 });
 
 export function remoteConfigPath(configPath: string): string {
   return join(dirname(configPath), 'remote-center.json');
 }
 
-/** Validates and normalizes an http(s) remote center URL (strips trailing slashes). */
+/** Whether a hostname refers to the local machine's loopback interface (where plain HTTP never leaves the host). */
+export function isLoopbackHostname(host: string): boolean {
+  const cleaned = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleaned) return false;
+  if (cleaned === 'localhost' || cleaned === '::1') return true;
+  if (cleaned.startsWith('127.')) {
+    const octets = cleaned.split('.').map(Number);
+    return octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+  }
+  return false;
+}
+
+/**
+ * Validates and normalizes a remote center URL (strips trailing slashes).
+ * Enforces HTTPS for all non-loopback hosts so bearer tokens and session data are never sent over plain HTTP.
+ */
 export function normalizeRemoteUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) throw new Error('Enter a remote center URL (for example http://mac-mini:7718).');
+  if (!trimmed) throw new Error('Enter a remote center URL (for example https://mac-mini:7718).');
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Remote center URL must be a valid http:// or https:// address.');
+    throw new Error('Remote center URL must be a valid https:// address (plain http:// is allowed only for loopback).');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Remote center URL must start with http:// or https://.');
+    throw new Error('Remote center URL must use https:// (plain http:// is allowed only for loopback).');
   }
   if (parsed.username || parsed.password) {
     throw new Error('Pass the bearer token in the token field instead of inside the URL.');
   }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    throw new Error(
+      'Remote center URL must use https:// (plain http:// is allowed only for loopback addresses). '
+      + 'Copy a fresh sw-pair:// pairing code from your Host Mode center, or use an HTTPS endpoint.',
+    );
+  }
   return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
 
-export function readRemoteCenter(configPath: string): RemoteCenterSettings | null {
+function normalizeRemoteSettings(value: RemoteCenterSettings): RemoteCenterSettings {
+  const url = normalizeRemoteUrl(value.url);
+  const token = value.token.trim();
+  const certSha256 = normalizeCertFingerprint(value.certSha256);
+  if (certSha256 && !url.startsWith('https://')) {
+    throw new Error('A TLS certificate fingerprint requires an https:// remote center URL.');
+  }
+  return certSha256 ? { url, token, certSha256 } : { url, token };
+}
+
+/** Reads `remote-center.json` and distinguishes missing, valid HTTPS/loopback, and legacy plaintext HTTP configs. */
+export function readRemoteCenterState(configPath: string): RemoteCenterDiskState {
   const path = remoteConfigPath(configPath);
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) return { status: 'none' };
+  let parsed: z.infer<typeof RemoteFileSchema>;
   try {
-    const parsed = RemoteFileSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
-    return { url: normalizeRemoteUrl(parsed.url), token: parsed.token.trim() };
+    parsed = RemoteFileSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
   } catch {
-    return null;
+    return { status: 'none' };
+  }
+  try {
+    const settings = normalizeRemoteSettings(parsed);
+    if (!settings.token) return { status: 'none' };
+    return { status: 'valid', settings };
+  } catch (err) {
+    const rawUrl = parsed.url.trim();
+    if (/^http:\/\//i.test(rawUrl)) {
+      return {
+        status: 'insecure_legacy',
+        url: rawUrl,
+        error: 'Plain http:// remote centers are disabled. Copy a fresh https:// sw-pair:// pairing code from your Host Mode center and reconnect.',
+      };
+    }
+    return {
+      status: 'insecure_legacy',
+      url: rawUrl,
+      error: err instanceof Error ? err.message : 'Invalid remote center configuration. Reconnect with a fresh sw-pair:// code.',
+    };
   }
 }
 
+export function readRemoteCenter(configPath: string): RemoteCenterSettings | null {
+  const state = readRemoteCenterState(configPath);
+  return state.status === 'valid' ? state.settings : null;
+}
+
 export function writeRemoteCenter(configPath: string, value: RemoteCenterSettings): RemoteCenterSettings {
-  const normalized: RemoteCenterSettings = {
-    url: normalizeRemoteUrl(value.url),
-    token: value.token.trim(),
-  };
+  const normalized = normalizeRemoteSettings(value);
   if (!normalized.token) throw new Error('Enter the user token from the primary center.');
   const path = remoteConfigPath(configPath);
   writeFileAtomic(path, JSON.stringify(normalized, null, 2) + '\n');
@@ -147,7 +217,7 @@ function isPrivateLanIpv4(address: string): boolean {
 
 /** Picks the best reachable URL for pairing (Tailscale IPv4 > LAN IPv4 > any non-loopback IPv4 > hostname). */
 export function detectPrimaryUrl(port: number, listen: string | null | undefined): string {
-  const loopback = listen === '127.0.0.1' || listen === '::1' || listen === 'localhost';
+  const loopback = listen ? isLoopbackHostname(listen) : false;
   const ipv4s: string[] = [];
   if (!loopback) {
     for (const entries of Object.values(networkInterfaces())) {
@@ -163,14 +233,17 @@ export function detectPrimaryUrl(port: number, listen: string | null | undefined
     ipv4s.find(isPrivateLanIpv4) ??
     ipv4s[0] ??
     (loopback ? '127.0.0.1' : hostname() || '127.0.0.1');
-  return `http://${chosen}:${port}`;
+  const scheme = loopback ? 'http' : 'https';
+  return `${scheme}://${chosen}:${port}`;
 }
 
-export function encodePairingCode(url: string, token: string): string {
-  const normalizedUrl = normalizeRemoteUrl(url);
-  const trimmedToken = token.trim();
-  if (!trimmedToken) throw new Error('Primary center token is not ready yet.');
-  const payload = Buffer.from(JSON.stringify({ u: normalizedUrl, t: trimmedToken }), 'utf8').toString('base64url');
+export function encodePairingCode(url: string, token: string, certSha256?: string): string {
+  const normalized = normalizeRemoteSettings({ url, token, certSha256 });
+  if (!normalized.token) throw new Error('Primary center token is not ready yet.');
+  const payloadObj = normalized.certSha256
+    ? { u: normalized.url, t: normalized.token, fp: normalized.certSha256 }
+    : { u: normalized.url, t: normalized.token };
+  const payload = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
   return PAIRING_PREFIX + payload;
 }
 
@@ -192,42 +265,247 @@ export function parsePairingCode(raw: string): RemoteCenterSettings {
   }
   const token = checked.data.t.trim();
   if (!token) throw new Error('Pairing code is missing the bearer token.');
-  return { url: normalizeRemoteUrl(checked.data.u), token };
+  return normalizeRemoteSettings({
+    url: checked.data.u,
+    token,
+    certSha256: checked.data.fp,
+  });
 }
 
 export function resolveRemoteInput(input: {
   pairingCode?: string;
   url?: string;
   token?: string;
+  certSha256?: string;
   fallbackUrl?: string;
   fallbackToken?: string;
+  fallbackCertSha256?: string;
 }): RemoteCenterSettings {
   const code = input.pairingCode?.trim();
   if (code) return parsePairingCode(code);
   const savedUrl = input.fallbackUrl?.trim() ? normalizeRemoteUrl(input.fallbackUrl) : undefined;
   const url = normalizeRemoteUrl(input.url ?? savedUrl ?? '');
   const explicitToken = input.token?.trim() ?? '';
-  // Never leak a saved bearer token to a different remote center URL.
+  const explicitFp = normalizeCertFingerprint(input.certSha256);
+  // Never leak a saved bearer token or certificate pin to a different remote center URL.
   const sameSavedCenter = savedUrl !== undefined && url === savedUrl;
   const token = explicitToken || (sameSavedCenter ? (input.fallbackToken?.trim() ?? '') : '');
+  const certSha256 = explicitFp ?? (sameSavedCenter ? normalizeCertFingerprint(input.fallbackCertSha256) : undefined);
   if (!token) {
     if (savedUrl && !sameSavedCenter) {
       throw new Error('Remote center URL changed. Enter a fresh bearer token or paste a sw-pair:// pairing code for the new center.');
     }
     throw new Error('Enter the user token or paste a sw-pair:// pairing code from the primary center.');
   }
-  return { url, token };
+  return normalizeRemoteSettings({ url, token, certSha256 });
+}
+
+function toNodeHeaders(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => { out[key] = value; });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key] = value;
+    return out;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (value !== undefined) out[key] = String(value);
+  }
+  return out;
+}
+
+function createPinnedTlsAgent(expectedSha256: string): HttpsAgent {
+  const agent = new HttpsAgent({ keepAlive: false });
+  const customAgent = agent as unknown as {
+    createConnection(
+      options: { host?: string; hostname?: string; port?: number | string },
+      callback?: (err: Error | null, socket?: TLSSocket) => void,
+    ): TLSSocket | undefined;
+  };
+  customAgent.createConnection = (options, callback) => {
+    const host = options.hostname ?? options.host ?? '127.0.0.1';
+    const port = Number(options.port ?? 443);
+    const socket = tlsConnect({
+      host,
+      port,
+      servername: isIP(host) === 0 ? host : undefined,
+      minVersion: 'TLSv1.2',
+      // Trust is established strictly by pinning the peer certificate SHA-256 fingerprint below BEFORE
+      // passing the socket back to `https.request` (so no HTTP headers or bearer token ever leave the client on mismatch).
+      rejectUnauthorized: false,
+    });
+    let settled = false;
+    const finish = (err: Error | null, verified?: TLSSocket) => {
+      if (settled) return;
+      settled = true;
+      callback?.(err, verified);
+    };
+    socket.once('secureConnect', () => {
+      const peer = socket.getPeerCertificate(false);
+      if (!peer?.raw || !Buffer.isBuffer(peer.raw)) {
+        const err = new Error('Remote center presented no TLS certificate.');
+        socket.destroy(err);
+        finish(err);
+        return;
+      }
+      const actual = certDerFingerprintSha256(peer.raw);
+      if (!fingerprintsEqual(actual, expectedSha256)) {
+        const err = new Error(
+          `Remote center TLS certificate fingerprint mismatch (expected ${expectedSha256.slice(0, 12)}…, got ${actual.slice(0, 12)}…). `
+          + 'Copy a fresh sw-pair:// pairing code from your Host Mode center.',
+        );
+        socket.destroy(err);
+        finish(err);
+        return;
+      }
+      finish(null, socket);
+    });
+    socket.once('error', (err) => finish(err));
+    socket.once('close', () => {
+      if (!settled) finish(new Error('TLS connection closed before certificate verification completed.'));
+    });
+    return undefined;
+  };
+  return agent;
+}
+
+/**
+ * Returns a Fetch-compatible transport that strictly enforces HTTPS for non-loopback endpoints and pins the
+ * server certificate SHA-256 fingerprint during the TLS handshake before any HTTP headers are transmitted.
+ */
+export function createPinnedHttpsFetcher(certSha256: string): typeof fetch {
+  const expectedSha256 = normalizeCertFingerprint(certSha256);
+  if (!expectedSha256) throw new Error('Expected a valid SHA-256 certificate fingerprint.');
+
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Pinned TLS transport only supports https:// URLs.');
+    }
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    const headers = toNodeHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Request aborted.');
+    }
+
+    const agent = createPinnedTlsAgent(expectedSha256);
+    return new Promise<Response>((resolve, reject) => {
+      let settled = false;
+      const cleanupAgent = () => { try { agent.destroy(); } catch { /* ignore */ } };
+      const req = httpsRequest(parsed, { method, headers, agent }, (res) => {
+        const status = res.statusCode ?? 200;
+        const statusText = res.statusMessage ?? '';
+        const resHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const entry of value) resHeaders.append(key, entry);
+          } else {
+            resHeaders.set(key, value);
+          }
+        }
+        const nullBody = status === 204 || status === 205 || status === 304;
+        if (nullBody) {
+          res.resume();
+          cleanupAgent();
+          settled = true;
+          resolve(new Response(null, { status, statusText, headers: resHeaders }));
+          return;
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const onAbort = () => {
+              res.destroy();
+              req.destroy();
+              cleanupAgent();
+              try { controller.error(signal?.reason instanceof Error ? signal.reason : new Error('Request aborted.')); }
+              catch { /* already closed */ }
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            res.on('data', (chunk: Buffer) => {
+              try { controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)); }
+              catch { /* stream already canceled */ }
+            });
+            res.once('end', () => {
+              signal?.removeEventListener('abort', onAbort);
+              cleanupAgent();
+              try { controller.close(); } catch { /* already closed */ }
+            });
+            res.once('error', (err) => {
+              signal?.removeEventListener('abort', onAbort);
+              cleanupAgent();
+              try { controller.error(err); } catch { /* already closed */ }
+            });
+          },
+          cancel() {
+            res.destroy();
+            req.destroy();
+            cleanupAgent();
+          },
+        });
+        settled = true;
+        resolve(new Response(stream, { status, statusText, headers: resHeaders }));
+      });
+
+      const onPreResponseAbort = () => {
+        req.destroy(signal?.reason instanceof Error ? signal.reason : new Error('Request aborted.'));
+      };
+      signal?.addEventListener('abort', onPreResponseAbort, { once: true });
+
+      req.once('response', () => {
+        signal?.removeEventListener('abort', onPreResponseAbort);
+      });
+      req.once('error', (err) => {
+        signal?.removeEventListener('abort', onPreResponseAbort);
+        cleanupAgent();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      const body = init?.body;
+      if (typeof body === 'string') {
+        req.end(body);
+      } else if (body instanceof Uint8Array) {
+        req.end(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
+      } else if (body instanceof ArrayBuffer) {
+        req.end(Buffer.from(body));
+      } else {
+        req.end();
+      }
+    });
+  }) as typeof fetch;
+}
+
+function resolveRemoteTransport(remote: RemoteCenterSettings, explicitFetcher?: typeof fetch): {
+  remote: RemoteCenterSettings;
+  fetcher: typeof fetch;
+} {
+  const validated = normalizeRemoteSettings(remote);
+  if (explicitFetcher) return { remote: validated, fetcher: explicitFetcher };
+  if (validated.certSha256) {
+    return { remote: validated, fetcher: createPinnedHttpsFetcher(validated.certSha256) };
+  }
+  return { remote: validated, fetcher: fetch };
 }
 
 export async function enrollRemoteCollector(
   remote: RemoteCenterSettings,
   identity: { serverId: string; label: string },
-  fetcher: typeof fetch = fetch,
+  explicitFetcher?: typeof fetch,
 ): Promise<RemoteCollectorEnrollResponse> {
-  const response = await fetcher(`${remote.url}/plugin-rpc/collector/enroll`, {
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+  const response = await fetcher(`${target.url}/plugin-rpc/collector/enroll`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${remote.token}`,
+      Authorization: `Bearer ${target.token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(identity),
@@ -245,21 +523,22 @@ export async function enrollRemoteCollector(
   return { mode: 'push', sourceId: body.sourceId, serverId: body.serverId, machine: body.machine };
 }
 
-/** CenterClient that pushes a secondary host's own Paseo sessions to the primary center over Bearer-authenticated HTTP. */
+/** CenterClient that pushes a secondary host's own Paseo sessions to the primary center over Bearer-authenticated HTTPS. */
 export function createRemoteCollectorClient(
   remote: RemoteCenterSettings,
   identity: { serverId: string; label: string },
-  fetcher: typeof fetch = fetch,
+  explicitFetcher?: typeof fetch,
 ): CenterClient {
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
   async function call<T>(op: RemoteCollectorOp, schema: z.ZodType<T>, payload: unknown): Promise<T> {
     const what = `POST /plugin-rpc/collector/${op}`;
     let res: Response;
     let text: string;
     try {
-      res = await fetcher(`${remote.url}/plugin-rpc/collector/${op}`, {
+      res = await fetcher(`${target.url}/plugin-rpc/collector/${op}`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${remote.token}`,
+          Authorization: `Bearer ${target.token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ serverId: identity.serverId, label: identity.label, payload }),
@@ -301,12 +580,13 @@ export function createRemoteCollectorClient(
 
 export async function pingRemoteCenter(
   remote: RemoteCenterSettings,
-  fetcher: typeof fetch = fetch,
+  explicitFetcher?: typeof fetch,
 ): Promise<RemotePingResult> {
   try {
-    const response = await fetcher(`${remote.url}/plugin-rpc/ping`, {
+    const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+    const response = await fetcher(`${target.url}/plugin-rpc/ping`, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${remote.token}` },
+      headers: { Authorization: `Bearer ${target.token}` },
       signal: AbortSignal.timeout(PING_TIMEOUT_MS),
     });
     if (response.status === 401 || response.status === 403) {
@@ -330,12 +610,13 @@ export async function invokeRemoteRpc(
   remote: RemoteCenterSettings,
   method: string,
   input: unknown,
-  fetcher: typeof fetch = fetch,
+  explicitFetcher?: typeof fetch,
 ): Promise<unknown> {
-  const response = await fetcher(`${remote.url}/plugin-rpc/invoke`, {
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+  const response = await fetcher(`${target.url}/plugin-rpc/invoke`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${remote.token}`,
+      Authorization: `Bearer ${target.token}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ method, input }),
@@ -356,16 +637,23 @@ export async function subscribeRemoteEvents(
   remote: RemoteCenterSettings,
   method: string,
   context: Pick<PluginSubscriptionContext, 'push' | 'signal'>,
-  fetcher: typeof fetch = fetch,
+  explicitFetcher?: typeof fetch,
 ): Promise<void> {
+  let target: RemoteCenterSettings;
+  let fetcher: typeof fetch;
+  try {
+    ({ remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher));
+  } catch {
+    return;
+  }
   let attempt = 0;
   let hadConnection = false;
   while (!context.signal.aborted) {
     try {
-      const response = await fetcher(`${remote.url}/plugin-rpc/events?method=${encodeURIComponent(method)}`, {
+      const response = await fetcher(`${target.url}/plugin-rpc/events?method=${encodeURIComponent(method)}`, {
         method: 'GET',
         headers: {
-          Authorization: `Bearer ${remote.token}`,
+          Authorization: `Bearer ${target.token}`,
           Accept: 'text/event-stream',
         },
         signal: context.signal,
@@ -469,7 +757,7 @@ export function createPluginRpcBridge(
   getRemote: () => RemoteCenterSettings | null,
   options: PluginRpcBridgeOptions = {},
 ): PluginRpcBridge {
-  const fetcher = options.fetcher ?? fetch;
+  const explicitFetcher = options.fetcher;
   const inferReasonFallback = options.reasonFallbackRpcs === undefined;
   const fallbackRpcs = new Set<string>(options.reasonFallbackRpcs);
   const rpcHandlers = new Map<string, LocalRpcHandler>();
@@ -495,7 +783,7 @@ export function createPluginRpcBridge(
             const legContext: PluginSubscriptionContext = { ...context, signal: leg.signal };
             const remote = getRemote();
             if (remote) {
-              void subscribeRemoteEvents(remote, contract.name, legContext, fetcher);
+              void subscribeRemoteEvents(remote, contract.name, legContext, explicitFetcher);
             } else {
               void Promise.resolve(subHandler(input, legContext)).catch(() => {});
             }
@@ -526,7 +814,7 @@ export function createPluginRpcBridge(
         const remote = getRemote();
         if (!remote) return rpcHandler(input, context);
         try {
-          return await invokeRemoteRpc(remote, contract.name, input, fetcher);
+          return await invokeRemoteRpc(remote, contract.name, input, explicitFetcher);
         } catch (err) {
           if (hasReasonFallback) {
             const message = err instanceof Error ? err.message : String(err);

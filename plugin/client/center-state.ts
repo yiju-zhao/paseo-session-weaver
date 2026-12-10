@@ -32,9 +32,10 @@ export type RemoteDraft = {
   pairingCode: string;
   url: string;
   token: string;
+  certSha256?: string;
 };
 
-export type RemoteConnectPayload = { pairingCode: string } | { url: string; token?: string };
+export type RemoteConnectPayload = { pairingCode: string } | { url: string; token?: string; certSha256?: string };
 
 /**
  * Canonical React Query keys shared across Base screens, Settings, and Onboarding so
@@ -107,7 +108,7 @@ export function invalidateCenterQueries(
 export function shouldCacheRemoteAction(input: RpcInput<typeof remoteCenterConfig>): boolean {
   if (input.action === 'reveal_pairing' || input.action === 'reveal_local_token') return false;
   if (input.action === 'test') {
-    return input.pairingCode === undefined && input.url === undefined && input.token === undefined;
+    return input.pairingCode === undefined && input.url === undefined && input.token === undefined && input.certSha256 === undefined;
   }
   return true;
 }
@@ -146,7 +147,12 @@ export function buildRemoteDraftPayload(draft: RemoteDraft): RemoteConnectPayloa
   if (!draft.manual && draft.pairingCode.trim()) {
     return { pairingCode: draft.pairingCode.trim() };
   }
-  return { url: draft.url, token: draft.token || undefined };
+  const certSha256 = draft.certSha256?.trim() || undefined;
+  return {
+    url: draft.url,
+    token: draft.token || undefined,
+    ...(certSha256 ? { certSha256 } : {}),
+  };
 }
 
 export function canSubmitRemoteDraft(

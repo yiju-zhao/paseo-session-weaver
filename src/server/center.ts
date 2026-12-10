@@ -1,6 +1,7 @@
 import { serve } from '@hono/node-server';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { defaultDeps } from '../domain/types.ts';
@@ -20,6 +21,7 @@ import { createApp, type AppOptions } from './http.ts';
 import { ModelCatalog } from './model-catalog.ts';
 import { MODEL_OPTIONS, Settings } from './settings.ts';
 import { attachStream } from './stream.ts';
+import { certPemFingerprintSha256, type CenterTlsMaterial } from './tls.ts';
 
 export type CenterOptions = {
   config: ServerConfig & { dbPath: string };
@@ -40,11 +42,15 @@ export type CenterOptions = {
   afterBatch?: () => void;
   openDatabase?: typeof openDb;
   mountExtra?: AppOptions['mountExtra'];
+  /** Optional TLS key/cert to serve the center over HTTPS instead of plain HTTP. */
+  tls?: Pick<CenterTlsMaterial, 'key' | 'cert'> & { fingerprintSha256?: string };
 };
 
 export type RunningCenter = {
   db: DatabaseSync;
   port: number;
+  protocol: 'http' | 'https';
+  tlsFingerprintSha256: string | null;
   previews: ReturnType<typeof createMergePreviews>;
   scheduler: (NonNullable<AppOptions['scheduler']> & Partial<Pick<Scheduler, 'prioritizeSessionMap' | 'prioritizeRegroupSessionMap' | 'prioritizeTurnHeaders' | 'activity' | 'resetErrors' | 'getWeavingMode' | 'setWeavingMode' | 'resumeNow' | 'requestManualWeave' | 'wake'>>) | null;
   feed: ChangeFeed;
@@ -77,7 +83,7 @@ function readTokenFile(path: string): string {
   return token;
 }
 
-export async function startCenter({ config, configDir, webDir, log, runner, paseoRunner, directRunner, claudeModels, paseoModels, fetchImpl, plugin, upstream, toolUsage, afterBatch, openDatabase = openDb, mountExtra }: CenterOptions): Promise<RunningCenter> {
+export async function startCenter({ config, configDir, webDir, log, runner, paseoRunner, directRunner, claudeModels, paseoModels, fetchImpl, plugin, upstream, toolUsage, afterBatch, openDatabase = openDb, mountExtra, tls }: CenterOptions): Promise<RunningCenter> {
   const understanding = understandingSettings(config);
   let guard: DatabaseSync | undefined;
   let db: DatabaseSync | undefined;
@@ -147,8 +153,18 @@ export async function startCenter({ config, configDir, webDir, log, runner, pase
     const app = createApp(database, config, undefined, undefined, { scheduler, webDir, settings, previews, plugin, upstream, toolUsage, afterBatch, mountExtra });
     const status = () => scheduler?.status() ?? disabledStatus();
     const feed = new ChangeFeed(database, { status, boardStatus: plugin ? () => [plugin.paseoHostSelection(), toolUsage?.()] : undefined });
-    const server = serve({ fetch: app.fetch, port: config.port, hostname: config.listen });
-    const stream = attachStream(server as Server, feed);
+    const protocol: 'http' | 'https' = tls ? 'https' : 'http';
+    const tlsFingerprintSha256 = tls ? (tls.fingerprintSha256 ?? certPemFingerprintSha256(tls.cert)) : null;
+    const server = tls
+      ? serve({
+          fetch: app.fetch,
+          port: config.port,
+          hostname: config.listen,
+          createServer: createHttpsServer,
+          serverOptions: { key: tls.key, cert: tls.cert, minVersion: 'TLSv1.2' },
+        })
+      : serve({ fetch: app.fetch, port: config.port, hostname: config.listen });
+    const stream = attachStream(server as unknown as Server, feed);
     let address: number;
     try {
       address = await new Promise<number>((resolve, reject) => {
@@ -167,7 +183,7 @@ export async function startCenter({ config, configDir, webDir, log, runner, pase
       throw err;
     }
     scheduler?.start();
-    const listening = `agent-pm server: listening on :${address} (${config.listen ?? 'all interfaces'})`;
+    const listening = `agent-pm server: listening on ${protocol}://:${address} (${config.listen ?? 'all interfaces'})`;
     log(plugin ? listening : `${listening}, db ${config.dbPath}, ${Object.keys(config.collectors).length} collector(s)`);
     let stopping: Promise<void> | undefined;
     async function shutdown() {
@@ -187,7 +203,7 @@ export async function startCenter({ config, configDir, webDir, log, runner, pase
         }
       }
     }
-    return { db: database, feed, previews, scheduler, port: address, settings, run, catalog, status, stop: () => stopping ??= shutdown() };
+    return { db: database, port: address, protocol, tlsFingerprintSha256, previews, scheduler, feed, settings, run, catalog, status, stop: () => stopping ??= shutdown() };
   } catch (err) {
     db?.close();
     guard?.close();

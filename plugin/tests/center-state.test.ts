@@ -148,9 +148,10 @@ describe('remote cache write policy and secret sanitization', () => {
 
     // Draft connection tests must never overwrite live connection state in cache.
     expect(shouldCacheRemoteAction({ action: 'test', pairingCode: 'sw-pair://broken' })).toBe(false);
-    expect(shouldCacheRemoteAction({ action: 'test', url: 'http://broken:7718', token: 'tok_bad' })).toBe(false);
-    expect(shouldCacheRemoteAction({ action: 'test', url: 'http://broken:7718', token: undefined })).toBe(false);
+    expect(shouldCacheRemoteAction({ action: 'test', url: 'https://broken:7718', token: 'tok_bad' })).toBe(false);
+    expect(shouldCacheRemoteAction({ action: 'test', url: 'https://broken:7718', token: undefined })).toBe(false);
     expect(shouldCacheRemoteAction({ action: 'test', token: 'tok_only' })).toBe(false);
+    expect(shouldCacheRemoteAction({ action: 'test', certSha256: 'a1'.repeat(32) })).toBe(false);
 
     // Secret-revealing actions must never persist plaintext secrets in React Query cache.
     expect(shouldCacheRemoteAction({ action: 'reveal_pairing' })).toBe(false);
@@ -178,18 +179,18 @@ describe('remote cache write policy and secret sanitization', () => {
 });
 
 describe('remote pairing draft helpers and listen classification', () => {
-  it('builds pairing-code payloads when pairing mode is active and URL/token payloads in manual mode', () => {
+  it('builds pairing-code payloads when pairing mode is active and URL/token/certSha256 payloads in manual mode', () => {
     expect(buildRemoteDraftPayload({
-      manual: false, pairingCode: '  sw-pair://abc  ', url: 'http://ignored:7718', token: 'ignored',
+      manual: false, pairingCode: '  sw-pair://abc  ', url: 'https://ignored:7718', token: 'ignored',
     })).toEqual({ pairingCode: 'sw-pair://abc' });
 
     expect(buildRemoteDraftPayload({
-      manual: true, pairingCode: 'sw-pair://ignored', url: 'http://100.64.0.1:7718', token: 'tok_123',
-    })).toEqual({ url: 'http://100.64.0.1:7718', token: 'tok_123' });
+      manual: true, pairingCode: 'sw-pair://ignored', url: 'https://100.64.0.1:7718', token: 'tok_123', certSha256: '  ' + 'a1'.repeat(32) + '  ',
+    })).toEqual({ url: 'https://100.64.0.1:7718', token: 'tok_123', certSha256: 'a1'.repeat(32) });
 
     expect(buildRemoteDraftPayload({
-      manual: true, pairingCode: '', url: 'http://100.64.0.1:7718', token: '',
-    })).toEqual({ url: 'http://100.64.0.1:7718', token: undefined });
+      manual: true, pairingCode: '', url: 'https://100.64.0.1:7718', token: '', certSha256: '   ',
+    })).toEqual({ url: 'https://100.64.0.1:7718', token: undefined });
   });
 
   it('validates submission requirements for fresh pairing vs updating an existing client connection', () => {

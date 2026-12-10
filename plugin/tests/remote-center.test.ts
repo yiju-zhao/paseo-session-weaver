@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defineRpc, defineSubscription } from '@getpaseo/plugin';
@@ -8,6 +8,7 @@ import { z } from 'zod';
 
 import { startCenter, type RunningCenter } from '../../src/server/center.ts';
 import type { ServerConfig } from '../../src/server/config.ts';
+import { ensureCenterTls } from '../../src/server/tls.ts';
 import {
   clearRemoteCenter,
   createPluginRpcBridge,
@@ -15,10 +16,12 @@ import {
   detectPrimaryUrl,
   encodePairingCode,
   enrollRemoteCollector,
+  isLoopbackHostname,
   normalizeRemoteUrl,
   parsePairingCode,
   pingRemoteCenter,
   readRemoteCenter,
+  readRemoteCenterState,
   remoteConfigPath,
   resolveRemoteInput,
   supportsReasonFallback,
@@ -49,23 +52,44 @@ describe('remote-center config helpers', () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('normalizes valid http(s) URLs and rejects invalid or credential-bearing URLs', () => {
-    expect(normalizeRemoteUrl(' http://mac-mini:7718/// ')).toBe('http://mac-mini:7718');
+  it('enforces https:// for non-loopback URLs, allows loopback http://, and rejects invalid or credential-bearing URLs', () => {
+    expect(isLoopbackHostname('127.0.0.1')).toBe(true);
+    expect(isLoopbackHostname('localhost')).toBe(true);
+    expect(isLoopbackHostname('[::1]')).toBe(true);
+    expect(isLoopbackHostname('100.64.0.1')).toBe(false);
+    expect(isLoopbackHostname('mac-mini')).toBe(false);
+
+    expect(normalizeRemoteUrl(' https://mac-mini:7718/// ')).toBe('https://mac-mini:7718');
     expect(normalizeRemoteUrl('https://center.example.com/base/')).toBe('https://center.example.com/base');
+    expect(normalizeRemoteUrl('http://127.0.0.1:7718/')).toBe('http://127.0.0.1:7718');
+    expect(normalizeRemoteUrl('http://localhost:7718')).toBe('http://localhost:7718');
+    expect(normalizeRemoteUrl('http://[::1]:7718')).toBe('http://[::1]:7718');
+
+    // Non-loopback plain HTTP must always be rejected.
+    expect(() => normalizeRemoteUrl('http://mac-mini:7718')).toThrow(/https:\/\//);
+    expect(() => normalizeRemoteUrl('http://100.64.0.1:7718')).toThrow(/https:\/\//);
+    expect(() => normalizeRemoteUrl('http://192.168.1.50:7718')).toThrow(/https:\/\//);
     expect(() => normalizeRemoteUrl('')).toThrow(/Enter a remote center URL/);
-    expect(() => normalizeRemoteUrl('ftp://mac-mini:7718')).toThrow(/http:\/\/ or https:\/\//);
-    expect(() => normalizeRemoteUrl('http://user:pass@mac-mini:7718')).toThrow(/token field/);
+    expect(() => normalizeRemoteUrl('ftp://mac-mini:7718')).toThrow(/https:\/\//);
+    expect(() => normalizeRemoteUrl('https://user:pass@mac-mini:7718')).toThrow(/token field/);
   });
 
-  it('persists remote-center.json with 0600 permissions beside configPath and clears cleanly', () => {
+  it('persists remote-center.json with 0600 permissions (including certSha256), detects legacy plaintext HTTP, and clears cleanly', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sw-remote-'));
     dirs.push(dir);
     const configPath = join(dir, 'config.json');
+    const fp = 'a1'.repeat(32);
 
     expect(readRemoteCenter(configPath)).toBeNull();
-    const saved = writeRemoteCenter(configPath, { url: 'http://100.64.0.1:7718/', token: '  secret-token-abcd  ' });
-    expect(saved).toEqual({ url: 'http://100.64.0.1:7718', token: 'secret-token-abcd' });
+    expect(readRemoteCenterState(configPath)).toEqual({ status: 'none' });
+    const saved = writeRemoteCenter(configPath, {
+      url: 'https://100.64.0.1:7718/',
+      token: '  secret-token-abcd  ',
+      certSha256: `SHA256:${fp.toUpperCase()}`,
+    });
+    expect(saved).toEqual({ url: 'https://100.64.0.1:7718', token: 'secret-token-abcd', certSha256: fp });
     expect(readRemoteCenter(configPath)).toEqual(saved);
+    expect(readRemoteCenterState(configPath)).toEqual({ status: 'valid', settings: saved });
     expect(tokenLast4(saved.token)).toBe('abcd');
     expect(tokenLast4('abc')).toBeNull();
 
@@ -73,54 +97,94 @@ describe('remote-center config helpers', () => {
       expect(statSync(remoteConfigPath(configPath)).mode & 0o777).toBe(0o600);
     }
 
+    // Legacy non-loopback plain HTTP file on disk must be flagged instead of silently booting local DB or making HTTP calls.
+    writeFileSync(remoteConfigPath(configPath), JSON.stringify({ url: 'http://100.64.0.1:7718', token: 'legacy-tok' }), 'utf8');
+    expect(readRemoteCenter(configPath)).toBeNull();
+    const legacyState = readRemoteCenterState(configPath);
+    expect(legacyState.status).toBe('insecure_legacy');
+    if (legacyState.status === 'insecure_legacy') {
+      expect(legacyState.url).toBe('http://100.64.0.1:7718');
+      expect(legacyState.error).toMatch(/https:\/\//i);
+    }
+
+    // Writing a non-loopback plain HTTP config or pinning a fingerprint on plain HTTP must reject.
+    expect(() => writeRemoteCenter(configPath, { url: 'http://100.64.0.1:7718', token: 'tok' })).toThrow(/https:\/\//);
+    expect(() => writeRemoteCenter(configPath, { url: 'http://127.0.0.1:7718', token: 'tok', certSha256: fp })).toThrow(/https:\/\//);
+
     clearRemoteCenter(configPath);
     expect(readRemoteCenter(configPath)).toBeNull();
+    expect(readRemoteCenterState(configPath)).toEqual({ status: 'none' });
   });
 
-  it('encodes and parses one-click sw-pair:// codes and detects primary URLs', () => {
-    const code = encodePairingCode('http://100.111.225.68:7718/', 'secret-token-1234');
+  it('encodes and parses one-click sw-pair:// codes (with TLS fingerprint) and detects primary URLs', () => {
+    const fp = 'b2'.repeat(32);
+    const code = encodePairingCode('https://100.111.225.68:7718/', 'secret-token-1234', fp);
     expect(code.startsWith('sw-pair://')).toBe(true);
-    expect(parsePairingCode(`  ${code}  `)).toEqual({ url: 'http://100.111.225.68:7718', token: 'secret-token-1234' });
-    expect(resolveRemoteInput({ pairingCode: code })).toEqual({ url: 'http://100.111.225.68:7718', token: 'secret-token-1234' });
-    expect(() => parsePairingCode('http://100.111.225.68:7718')).toThrow(/sw-pair:\/\//);
-    expect(() => parsePairingCode('sw-pair://not-json')).toThrow(/Invalid pairing code/);
-    expect(detectPrimaryUrl(7718, '127.0.0.1')).toBe('http://127.0.0.1:7718');
-    expect(detectPrimaryUrl(7718, '0.0.0.0')).toMatch(/^http:\/\/.+:7718$/);
-  });
-
-  it('reuses a saved fallback token only when the target URL matches the saved center URL', () => {
-    const fallback = { fallbackUrl: 'http://100.64.0.10:7718', fallbackToken: 'saved-secret-token' };
-
-    // Omitting URL or supplying an equivalent normalized URL may reuse the saved token.
-    expect(resolveRemoteInput({ ...fallback })).toEqual({ url: 'http://100.64.0.10:7718', token: 'saved-secret-token' });
-    expect(resolveRemoteInput({ url: 'HTTP://100.64.0.10:7718/', ...fallback })).toEqual({
-      url: 'http://100.64.0.10:7718',
-      token: 'saved-secret-token',
+    expect(parsePairingCode(`  ${code}  `)).toEqual({
+      url: 'https://100.111.225.68:7718',
+      token: 'secret-token-1234',
+      certSha256: fp,
+    });
+    expect(resolveRemoteInput({ pairingCode: code })).toEqual({
+      url: 'https://100.111.225.68:7718',
+      token: 'secret-token-1234',
+      certSha256: fp,
     });
 
-    // Changing host, port, scheme, or path without a fresh token must refuse instead of leaking the saved token.
+    // Legacy plain-HTTP sw-pair:// payload targeting a remote IP must be rejected.
+    const legacyHttpPair = 'sw-pair://' + Buffer.from(JSON.stringify({ u: 'http://100.111.225.68:7718', t: 'tok' }), 'utf8').toString('base64url');
+    expect(() => parsePairingCode(legacyHttpPair)).toThrow(/https:\/\//);
+
+    expect(() => parsePairingCode('https://100.111.225.68:7718')).toThrow(/sw-pair:\/\//);
+    expect(() => parsePairingCode('sw-pair://not-json')).toThrow(/Invalid pairing code/);
+    expect(detectPrimaryUrl(7718, '127.0.0.1')).toBe('http://127.0.0.1:7718');
+    expect(detectPrimaryUrl(7718, '0.0.0.0')).toMatch(/^https:\/\/.+:7718$/);
+  });
+
+  it('reuses saved fallback token and TLS pin only when the target URL matches the saved center URL', () => {
+    const savedFp = 'c3'.repeat(32);
+    const newFp = 'd4'.repeat(32);
+    const fallback = {
+      fallbackUrl: 'https://100.64.0.10:7718',
+      fallbackToken: 'saved-secret-token',
+      fallbackCertSha256: savedFp,
+    };
+
+    // Omitting URL or supplying an equivalent normalized URL may reuse the saved token and cert pin.
+    expect(resolveRemoteInput({ ...fallback })).toEqual({
+      url: 'https://100.64.0.10:7718',
+      token: 'saved-secret-token',
+      certSha256: savedFp,
+    });
+    expect(resolveRemoteInput({ url: 'HTTPS://100.64.0.10:7718/', ...fallback })).toEqual({
+      url: 'https://100.64.0.10:7718',
+      token: 'saved-secret-token',
+      certSha256: savedFp,
+    });
+
+    // Changing host, port, or path without a fresh token must refuse instead of leaking the saved token.
     for (const editedUrl of [
-      'http://100.64.0.99:7718',
-      'http://100.64.0.10:8888',
-      'https://100.64.0.10:7718',
-      'http://100.64.0.10:7718/other',
+      'https://100.64.0.99:7718',
+      'https://100.64.0.10:8888',
+      'https://100.64.0.10:7718/other',
     ]) {
       expect(() => resolveRemoteInput({ url: editedUrl, ...fallback })).toThrow(/fresh bearer token/i);
       expect(() => resolveRemoteInput({ url: editedUrl, token: '   ', ...fallback })).toThrow(/fresh bearer token/i);
     }
 
     // Without a saved fallbackUrl, fallbackToken must never be attached to any supplied URL.
-    expect(() => resolveRemoteInput({ url: 'http://100.64.0.99:7718', fallbackToken: 'saved-secret-token' })).toThrow(/Enter the user token/);
+    expect(() => resolveRemoteInput({ url: 'https://100.64.0.99:7718', fallbackToken: 'saved-secret-token' })).toThrow(/Enter the user token/);
 
-    // Providing a fresh token or pairing code for a new URL succeeds cleanly.
-    expect(resolveRemoteInput({ url: 'http://100.64.0.99:7718/', token: 'fresh-token-9999', ...fallback })).toEqual({
-      url: 'http://100.64.0.99:7718',
+    // Providing a fresh token for a new URL must NOT inherit the old center's cert pin.
+    expect(resolveRemoteInput({ url: 'https://100.64.0.99:7718/', token: 'fresh-token-9999', ...fallback })).toEqual({
+      url: 'https://100.64.0.99:7718',
       token: 'fresh-token-9999',
     });
-    const newCode = encodePairingCode('http://100.64.0.99:7718', 'paired-token-9999');
+    const newCode = encodePairingCode('https://100.64.0.99:7718', 'paired-token-9999', newFp);
     expect(resolveRemoteInput({ pairingCode: newCode, ...fallback })).toEqual({
-      url: 'http://100.64.0.99:7718',
+      url: 'https://100.64.0.99:7718',
       token: 'paired-token-9999',
+      certSha256: newFp,
     });
   });
 });
@@ -431,6 +495,123 @@ describe('remote-center HTTP & SSE bridge end-to-end', () => {
     expect(await client.checkpoint('ag_mbp_1'))
       .toEqual({ agent_id: 'ag_mbp_1', session_key: null, checkpoint: null, state: null, last_batch_id: null });
     expect(await client.releaseLease({ source_id: 'paseo-mbp', instance_id: 'writer-mbp-01', lease_epoch: 1 }))
+      .toEqual({ released: true });
+  });
+
+  it('serves HTTPS with a self-signed TLS cert, pins SHA-256 on RPC/SSE/collector, and blocks mismatches before sending headers', async () => {
+    const pingRpc = defineRpc({
+      name: 'base.echo',
+      input: z.object({ msg: z.string() }),
+      output: z.object({ echoed: z.string() }),
+    });
+    const changesSub = defineSubscription({
+      name: 'base.changes',
+      input: z.object({}),
+      event: z.union([z.literal('ready'), z.object({ kind: z.string() })]),
+    });
+
+    const primaryHost = fakeServer();
+    const primaryBridge = createPluginRpcBridge(primaryHost.server, () => null);
+    const primaryListeners = new Set<(event: 'ready' | { kind: string }) => Promise<void>>();
+    primaryBridge.server.handle(pingRpc, ({ msg }) => ({ echoed: `https:${msg}` }));
+    primaryBridge.server.handle(changesSub, (_input, ctx) => {
+      const push = (event: 'ready' | { kind: string }) => ctx.push(event);
+      primaryListeners.add(push);
+      ctx.signal.addEventListener('abort', () => { primaryListeners.delete(push); }, { once: true });
+    });
+
+    const collector: RemoteCollectorHandlers = {
+      enroll({ serverId, label }) {
+        return { mode: 'push', sourceId: `paseo-${label}`, serverId, machine: label };
+      },
+      ingest() {
+        return { released: true };
+      },
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), 'sw-https-primary-'));
+    dirs.push(dir);
+    const tls = ensureCenterTls(dir);
+    let requestsSeen = 0;
+
+    const config: ServerConfig & { dbPath: string } = {
+      port: 0,
+      listen: '127.0.0.1',
+      dbPath: ':memory:',
+      userToken: 'https-primary-token-7777',
+      mcpToken: 'https-primary-mcp-token',
+      collectors: {},
+    };
+    const center = await startCenter({
+      config,
+      configDir: dir,
+      webDir: join(dir, 'no-web'),
+      log: () => {},
+      tls,
+      mountExtra: (app, requireUser) => {
+        app.use('/plugin-rpc/*', async (_c, next) => {
+          requestsSeen += 1;
+          await next();
+        });
+        primaryBridge.mountHttp(app, requireUser, { serverId: 'srv_https', version: '0.2.13' }, collector);
+      },
+    });
+    centers.push(center);
+
+    expect(center.protocol).toBe('https');
+    expect(center.tlsFingerprintSha256).toBe(tls.fingerprintSha256);
+
+    const httpsUrl = `https://127.0.0.1:${center.port}`;
+    const token = 'https-primary-token-7777';
+
+    // 1. Wrong TLS fingerprint must abort inside the TLS handshake BEFORE any HTTP request or bearer token reaches the server.
+    const wrongPin = tls.fingerprintSha256.startsWith('0') ? '1'.repeat(64) : '0'.repeat(64);
+    const badPinPing = await pingRemoteCenter({ url: httpsUrl, token, certSha256: wrongPin });
+    expect(badPinPing.ok).toBe(false);
+    if (!badPinPing.ok) expect(badPinPing.error).toMatch(/fingerprint mismatch/i);
+    expect(requestsSeen).toBe(0);
+
+    // 2. Self-signed HTTPS without a fingerprint must fail standard TLS verification (never silently trust self-signed certs).
+    const unpinnedPing = await pingRemoteCenter({ url: httpsUrl, token });
+    expect(unpinnedPing.ok).toBe(false);
+    expect(requestsSeen).toBe(0);
+
+    // 3. Non-loopback plain HTTP must be rejected locally without making any outbound request.
+    const fakeFetch = vi.fn();
+    const httpReject = await pingRemoteCenter({ url: 'http://100.64.1.2:7718', token }, fakeFetch as unknown as typeof fetch);
+    expect(httpReject.ok).toBe(false);
+    if (!httpReject.ok) expect(httpReject.error).toMatch(/https:\/\//);
+    expect(fakeFetch).not.toHaveBeenCalled();
+
+    // 4. Matching pinned SHA-256 succeeds end-to-end across ping, RPC, SSE subscription, and collector push.
+    const pinnedRemote: RemoteCenterSettings = { url: httpsUrl, token, certSha256: tls.fingerprintSha256 };
+    expect(await pingRemoteCenter(pinnedRemote)).toEqual({ ok: true, serverId: 'srv_https', version: '0.2.13' });
+    expect(requestsSeen).toBe(1);
+
+    const secondaryHost = fakeServer();
+    const secondaryBridge = createPluginRpcBridge(secondaryHost.server, () => pinnedRemote);
+    secondaryBridge.server.handle(pingRpc, () => ({ echoed: 'local' }));
+    secondaryBridge.server.handle(changesSub, () => {});
+
+    expect(await secondaryHost.rpc.get('base.echo')!({ msg: 'pinned' }, {})).toEqual({ echoed: 'https:pinned' });
+
+    const received: unknown[] = [];
+    const subAbort = new AbortController();
+    secondaryHost.sub.get('base.changes')!({}, {
+      paseo: undefined as unknown as PluginSubscriptionContext['paseo'],
+      signal: subAbort.signal,
+      async push(event) { received.push(event); },
+    });
+    await waitFor(() => primaryListeners.size === 1);
+    for (const send of primaryListeners) await send({ kind: 'https-sse' });
+    await waitFor(() => received.some(e => typeof e === 'object' && e !== null && (e as { kind?: string }).kind === 'https-sse'));
+    subAbort.abort();
+    await waitFor(() => primaryListeners.size === 0);
+
+    expect(await enrollRemoteCollector(pinnedRemote, { serverId: 'srv_laptop', label: 'laptop' }))
+      .toEqual({ mode: 'push', sourceId: 'paseo-laptop', serverId: 'srv_laptop', machine: 'laptop' });
+    const collectorClient = createRemoteCollectorClient(pinnedRemote, { serverId: 'srv_laptop', label: 'laptop' });
+    expect(await collectorClient.releaseLease({ source_id: 'paseo-laptop', instance_id: 'w1', lease_epoch: 1 }))
       .toEqual({ released: true });
   });
 });

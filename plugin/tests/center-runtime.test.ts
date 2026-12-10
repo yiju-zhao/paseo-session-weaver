@@ -9,7 +9,7 @@ import { config as fixtureConfig } from '../../tests/helpers/center.ts';
 import { CenterRuntime } from '../server/center-runtime.ts';
 import { DatabaseProblem, openPluginDatabase } from '../server/database.ts';
 import {
-  encodePairingCode, readRemoteCenter, type RemotePingResult,
+  encodePairingCode, parsePairingCode, readRemoteCenter, remoteConfigPath, type RemotePingResult,
 } from '../server/remote-center.ts';
 
 describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
@@ -54,8 +54,8 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     const onBeforeStopLocal = vi.fn(async () => overrides?.onBeforeStopLocal?.());
     const onModeChanged = vi.fn();
     const onRefreshCollectors = vi.fn();
-    const startCalls: Array<{ listen: string | undefined; fresh?: boolean }> = [];
-    const pingCalls: Array<{ url: string; token: string }> = [];
+    const startCalls: Array<{ listen: string | undefined; hasTls: boolean; fresh?: boolean }> = [];
+    const pingCalls: Array<{ url: string; token: string; certSha256?: string }> = [];
 
     const runtime = new CenterRuntime({
       paths: { daemonHome, configPath, stateRoot },
@@ -72,13 +72,13 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
       onModeChanged,
       onRefreshCollectors,
       startCenter: async (opts: CenterOptions): Promise<RunningCenter> => {
-        startCalls.push({ listen: opts.config.listen });
+        startCalls.push({ listen: opts.config.listen, hasTls: Boolean(opts.tls) });
         if (overrides?.startCenter) return overrides.startCenter(opts);
         return startCenter({ ...opts, config: { ...opts.config, port: 0 } });
       },
       openPluginDatabase: overrides?.openDatabase ?? openPluginDatabase,
       pingRemoteCenter: async (remote) => {
-        pingCalls.push({ url: remote.url, token: remote.token });
+        pingCalls.push({ url: remote.url, token: remote.token, ...(remote.certSha256 ? { certSha256: remote.certSha256 } : {}) });
         if (overrides?.pingResult) return overrides.pingResult(remote.url, remote.token);
         return { ok: true, serverId: 'srv_primary_remote', version: '0.2.2' };
       },
@@ -111,21 +111,23 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     const localStatus = await fx.runtime.status({});
     expect(localStatus).toMatchObject({ running: true, mode: 'local', canStartFresh: false, reason: '' });
 
-    // Switch to Client Mode via pairing code
-    const pairingCode = encodePairingCode('http://100.64.1.2:7718', 'remote-secret-9999');
+    // Switch to Client Mode via pairing code (with pinned TLS fingerprint)
+    const fp = 'a1'.repeat(32);
+    const pairingCode = encodePairingCode('https://100.64.1.2:7718', 'remote-secret-9999', fp);
     const saved = await fx.runtime.configureRemote({ action: 'save', pairingCode });
     expect(saved).toMatchObject({
       mode: 'remote',
-      remoteUrl: 'http://100.64.1.2:7718',
+      remoteUrl: 'https://100.64.1.2:7718',
       hasRemoteToken: true,
       remoteTokenLast4: '9999',
+      remoteCertPinned: true,
       remoteConnected: true,
       remoteServerId: 'srv_primary_remote',
       remoteCollectionMode: 'push',
     });
     expect(fx.runtime.isRemoteMode).toBe(true);
     expect(fx.runtime.currentCenter()).toBeUndefined();
-    expect(readRemoteCenter(fx.configPath)).toEqual({ url: 'http://100.64.1.2:7718', token: 'remote-secret-9999' });
+    expect(readRemoteCenter(fx.configPath)).toEqual({ url: 'https://100.64.1.2:7718', token: 'remote-secret-9999', certSha256: fp });
     expect(fx.onBeforeStopLocal).toHaveBeenCalledTimes(1);
     expect(fx.onModeChanged).toHaveBeenCalledTimes(1);
     expect(fx.onRefreshCollectors).toHaveBeenCalledTimes(1);
@@ -134,7 +136,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     expect(remoteStatus).toMatchObject({
       mode: 'remote',
       running: true,
-      remoteUrl: 'http://100.64.1.2:7718',
+      remoteUrl: 'https://100.64.1.2:7718',
       remoteConnected: true,
       remoteServerId: 'srv_primary_remote',
     });
@@ -171,7 +173,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     const okTest = await fx.runtime.configureRemote({
       action: 'test',
-      url: 'http://100.64.0.10:7718/',
+      url: 'https://100.64.0.10:7718/',
       token: 'good-token',
     });
     expect(okTest).toMatchObject({
@@ -183,7 +185,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     const badTest = await fx.runtime.configureRemote({
       action: 'test',
-      url: 'http://100.64.0.10:7718/',
+      url: 'https://100.64.0.10:7718/',
       token: 'wrong-token',
     });
     expect(badTest).toMatchObject({
@@ -203,14 +205,14 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
   it('preserves local Host Mode when save fails remote ping verification', async () => {
     const fx = createFixture({
-      pingResult: () => ({ ok: false, error: 'Could not reach http://100.64.0.99:7718: ECONNREFUSED' }),
+      pingResult: () => ({ ok: false, error: 'Could not reach https://100.64.0.99:7718: ECONNREFUSED' }),
     });
     await fx.runtime.boot();
     const originalCenter = fx.runtime.currentCenter();
     expect(originalCenter).toBeDefined();
 
     await expect(
-      fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.0.99:7718', token: 'tok-abcd' }),
+      fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.0.99:7718', token: 'tok-abcd' }),
     ).rejects.toThrow(/ECONNREFUSED/);
 
     expect(fx.runtime.isRemoteMode).toBe(false);
@@ -230,51 +232,58 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     await fx.runtime.boot();
     await fx.runtime.configureRemote({
       action: 'save',
-      url: 'http://100.64.0.10:7718',
+      url: 'https://100.64.0.10:7718',
       token: 'saved-old-token',
     });
     pingCalls.length = 0;
 
     // Editing the URL while leaving the token blank must fail before any network ping.
     await expect(
-      fx.runtime.configureRemote({ action: 'test', url: 'http://100.64.0.99:7718' }),
+      fx.runtime.configureRemote({ action: 'test', url: 'https://100.64.0.99:7718' }),
     ).rejects.toThrow(/fresh bearer token/i);
     await expect(
-      fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.0.99:7718', token: '' }),
+      fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.0.99:7718', token: '' }),
     ).rejects.toThrow(/fresh bearer token/i);
     expect(pingCalls).toEqual([]);
-    expect(readRemoteCenter(fx.configPath)).toEqual({ url: 'http://100.64.0.10:7718', token: 'saved-old-token' });
+    expect(readRemoteCenter(fx.configPath)).toEqual({ url: 'https://100.64.0.10:7718', token: 'saved-old-token' });
 
     // Re-testing the exact same normalized URL may reuse the saved token.
-    const sameUrlTest = await fx.runtime.configureRemote({ action: 'test', url: 'http://100.64.0.10:7718/' });
+    const sameUrlTest = await fx.runtime.configureRemote({ action: 'test', url: 'https://100.64.0.10:7718/' });
     expect(sameUrlTest.remoteConnected).toBe(true);
-    expect(pingCalls).toEqual([{ url: 'http://100.64.0.10:7718', token: 'saved-old-token' }]);
+    expect(pingCalls).toEqual([{ url: 'https://100.64.0.10:7718', token: 'saved-old-token' }]);
 
     // Testing a new URL with a fresh token uses only the new token.
     const newUrlTest = await fx.runtime.configureRemote({
       action: 'test',
-      url: 'http://100.64.0.99:7718',
+      url: 'https://100.64.0.99:7718',
       token: 'fresh-new-token',
     });
     expect(newUrlTest.remoteConnected).toBe(true);
-    expect(pingCalls.at(-1)).toEqual({ url: 'http://100.64.0.99:7718', token: 'fresh-new-token' });
+    expect(pingCalls.at(-1)).toEqual({ url: 'https://100.64.0.99:7718', token: 'fresh-new-token' });
   });
 
-  it('updates listen mode in config.json via set_network, restarts local center, and blocks set_network in remote mode', async () => {
+  it('updates listen mode in config.json via set_network, enables HTTPS + TLS pin on 0.0.0.0, and blocks set_network in remote mode', async () => {
     const fx = createFixture();
     await fx.runtime.boot();
-    expect(fx.startCalls).toEqual([{ listen: '127.0.0.1' }]);
+    expect(fx.startCalls).toEqual([{ listen: '127.0.0.1', hasTls: false }]);
+    expect(fx.runtime.currentCenter()?.protocol).toBe('http');
 
     const opened = await fx.runtime.configureRemote({ action: 'set_network', allowNetwork: true });
     expect(opened.localListen).toBe('0.0.0.0');
+    expect(opened.localCertFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(opened.suggestedLocalUrl).toMatch(/^https:\/\//);
+    expect(fx.runtime.currentCenter()?.protocol).toBe('https');
     const savedConfig = JSON.parse(readFileSync(fx.configPath, 'utf8')) as { listen: string };
     expect(savedConfig.listen).toBe('0.0.0.0');
-    expect(fx.startCalls).toEqual([{ listen: '127.0.0.1' }, { listen: '0.0.0.0' }]);
+    expect(fx.startCalls).toEqual([
+      { listen: '127.0.0.1', hasTls: false },
+      { listen: '0.0.0.0', hasTls: true },
+    ]);
     expect(fx.onBeforeStopLocal).toHaveBeenCalledTimes(1);
     expect(fx.onRefreshCollectors).toHaveBeenCalledTimes(1);
     expect(fx.onModeChanged).toHaveBeenCalledTimes(1);
 
-    // Reveal token and pairing code only on explicit reveal actions
+    // Reveal token and pairing code only on explicit reveal actions; pairing code embeds https:// + certSha256.
     const hidden = await fx.runtime.configureRemote({ action: 'get' });
     expect(hidden.localToken).toBeUndefined();
     expect(hidden.pairingCode).toBeUndefined();
@@ -284,9 +293,13 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     const revealedPairing = await fx.runtime.configureRemote({ action: 'reveal_pairing' });
     expect(revealedPairing.pairingCode?.startsWith('sw-pair://')).toBe(true);
+    const parsedPairing = parsePairingCode(revealedPairing.pairingCode!);
+    expect(parsedPairing.url).toMatch(/^https:\/\//);
+    expect(parsedPairing.token).toBe(fixtureConfig.userToken);
+    expect(parsedPairing.certSha256).toBe(opened.localCertFingerprint);
 
     // Switch to remote mode -> set_network must reject
-    await fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.2.2:7718', token: 'tok-5555' });
+    await fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.2.2:7718', token: 'tok-5555' });
     await expect(fx.runtime.configureRemote({ action: 'set_network', allowNetwork: false })).rejects.toThrow(/Switch back to local center/);
   });
 
@@ -326,7 +339,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     expect(await fx.runtime.storageUsage({})).toMatchObject({ used: 0 });
 
     // Launch save and clear back-to-back without awaiting save first: clear runs strictly after save completes.
-    const savePromise = fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.5.5:7718', token: 'tok-7777' });
+    const savePromise = fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.5.5:7718', token: 'tok-7777' });
     const clearPromise = fx.runtime.configureRemote({ action: 'clear' });
     const [saved, cleared] = await Promise.all([savePromise, clearPromise]);
 
@@ -337,7 +350,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     expect(readRemoteCenter(fx.configPath)).toBeNull();
     expect(await fx.runtime.storageUsage({})).toMatchObject({ used: 0 });
 
-    await fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.5.5:7718', token: 'tok-7777' });
+    await fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.5.5:7718', token: 'tok-7777' });
     expect(await fx.runtime.storageUsage({})).toBeNull();
   });
 
@@ -349,11 +362,11 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     const fx = createFixture({
       pingResult: async (url, token) => {
-        if (url === 'http://100.64.1.1:7718' && token === 'tok-aaaa') {
+        if (url === 'https://100.64.1.1:7718' && token === 'tok-aaaa') {
           if (holdA) return slowA.promise;
           return { ok: true, serverId: 'srv_A', version: '0.2.2' };
         }
-        if (url === 'http://100.64.2.2:7718' && token === 'tok-bbbb') {
+        if (url === 'https://100.64.2.2:7718' && token === 'tok-bbbb') {
           if (holdB) return slowB.promise;
           return { ok: true, serverId: 'srv_B', version: '0.2.2' };
         }
@@ -361,7 +374,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
       },
     });
 
-    await fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.1.1:7718', token: 'tok-aaaa' });
+    await fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.1.1:7718', token: 'tok-aaaa' });
     expect(await fx.runtime.status({})).toMatchObject({
       mode: 'remote',
       running: true,
@@ -372,13 +385,13 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     // 1. Slow checkRemote on Target A races with saving Target B
     holdA = true;
     const staleCheckA = fx.runtime.checkRemote();
-    await fx.runtime.configureRemote({ action: 'save', url: 'http://100.64.2.2:7718', token: 'tok-bbbb' });
+    await fx.runtime.configureRemote({ action: 'save', url: 'https://100.64.2.2:7718', token: 'tok-bbbb' });
     slowA.resolve({ ok: false, error: 'Target A timed out' });
     expect(await staleCheckA).toBe(false);
     expect(await fx.runtime.status({})).toMatchObject({
       mode: 'remote',
       running: true,
-      remoteUrl: 'http://100.64.2.2:7718',
+      remoteUrl: 'https://100.64.2.2:7718',
       remoteConnected: true,
       remoteServerId: 'srv_B',
       reason: '',
@@ -387,7 +400,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     // 2. Testing Target B's URL with a different (wrong) token must not clobber live Target B connection state
     const wrongTokenTest = await fx.runtime.configureRemote({
       action: 'test',
-      url: 'http://100.64.2.2:7718',
+      url: 'https://100.64.2.2:7718',
       token: 'tok-wrong',
     });
     expect(wrongTokenTest).toMatchObject({
@@ -399,7 +412,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     expect(await fx.runtime.status({})).toMatchObject({
       mode: 'remote',
       running: true,
-      remoteUrl: 'http://100.64.2.2:7718',
+      remoteUrl: 'https://100.64.2.2:7718',
       remoteConnected: true,
       remoteServerId: 'srv_B',
       reason: '',
@@ -424,6 +437,86 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
       remoteServerId: null,
       remoteError: '',
     });
+  });
+
+  it('parks legacy plain-HTTP remote-center.json offline without booting a local DB or sending tokens over HTTP', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'center-runtime-legacy-'));
+    dirs.push(dir);
+    const daemonHome = join(dir, 'daemon');
+    const configDir = join(dir, 'config');
+    const stateRoot = join(dir, 'state');
+    const dataDir = join(dir, 'data');
+    mkdirSync(daemonHome, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(stateRoot, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ ...fixtureConfig, listen: '127.0.0.1', collectors: {}, dbPath: join(dataDir, 'center.db'), understanding: { enabled: false } }) + '\n');
+    writeFileSync(remoteConfigPath(configPath), JSON.stringify({ url: 'http://100.64.1.2:7718', token: 'legacy-secret' }) + '\n');
+
+    const startCenterSpy = vi.fn(async (opts: CenterOptions) => startCenter({ ...opts, config: { ...opts.config, port: 0 } }));
+    const pingSpy = vi.fn(async () => ({ ok: true as const, serverId: 'srv_https', version: '0.2.13' }));
+
+    const runtime = new CenterRuntime({
+      paths: { daemonHome, configPath, stateRoot },
+      webDir: dir,
+      log: () => {},
+      upstream: undefined,
+      paseoHostSelection: () => ({ selected: [], total: 1 }),
+      paseoRunner: async () => ({ ok: false, kind: 'other', message: 'unused', durationMs: 0 }),
+      claudeModels: async () => [],
+      paseoModels: async () => [],
+      mountExtra: () => {},
+      getRemoteCollectionMode: () => 'pending',
+      onBeforeStopLocal: async () => undefined,
+      onModeChanged: () => {},
+      onRefreshCollectors: () => {},
+      startCenter: startCenterSpy,
+      pingRemoteCenter: pingSpy,
+    });
+    runtimes.push(runtime);
+
+    runtime.start();
+    expect(runtime.isRemoteMode).toBe(true);
+    expect(runtime.remoteCenter).toBeNull();
+    expect(startCenterSpy).not.toHaveBeenCalled();
+    expect(pingSpy).not.toHaveBeenCalled();
+
+    const status = await runtime.status({});
+    expect(status).toMatchObject({
+      mode: 'remote',
+      running: false,
+      remoteUrl: 'http://100.64.1.2:7718',
+      remoteConnected: false,
+    });
+    expect(status.reason).toMatch(/https:\/\//i);
+
+    const snapshot = await runtime.configureRemote({ action: 'get' });
+    expect(snapshot).toMatchObject({
+      mode: 'remote',
+      remoteUrl: 'http://100.64.1.2:7718',
+      remoteConnected: false,
+    });
+    expect(snapshot.remoteError).toMatch(/https:\/\//i);
+    expect(startCenterSpy).not.toHaveBeenCalled();
+    expect(pingSpy).not.toHaveBeenCalled();
+
+    // Upgrading via a fresh HTTPS pairing code recovers cleanly.
+    const fp = 'e5'.repeat(32);
+    const upgraded = await runtime.configureRemote({
+      action: 'save',
+      pairingCode: encodePairingCode('https://100.64.1.2:7718', 'fresh-https-token', fp),
+    });
+    expect(upgraded).toMatchObject({
+      mode: 'remote',
+      remoteUrl: 'https://100.64.1.2:7718',
+      remoteCertPinned: true,
+      remoteConnected: true,
+      remoteError: '',
+    });
+    expect(pingSpy).toHaveBeenCalledTimes(1);
+    expect(startCenterSpy).not.toHaveBeenCalled();
   });
 
   it('stops a concurrently booted local center without leaking when switchToRemote wins the race', async () => {
@@ -464,7 +557,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     const savePromise = fx.runtime.configureRemote({
       action: 'save',
-      url: 'http://100.64.9.9:7718',
+      url: 'https://100.64.9.9:7718',
       token: 'tok-9999',
     });
     await beforeStopEntered.promise;
@@ -478,7 +571,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
 
     expect(saved).toMatchObject({
       mode: 'remote',
-      remoteUrl: 'http://100.64.9.9:7718',
+      remoteUrl: 'https://100.64.9.9:7718',
       remoteConnected: true,
     });
     expect(stopSpy).toHaveBeenCalledOnce();

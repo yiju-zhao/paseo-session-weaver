@@ -40,7 +40,7 @@ function prepare() {
   vi.stubEnv('XDG_CONFIG_HOME', dir);
   vi.stubEnv('XDG_STATE_HOME', join(dir, 'state'));
   vi.stubGlobal('CHECKOUT_WEB_DIR', dir);
-  writeFileSync(join(conf, 'config.json'), JSON.stringify({ ...config, collectors: undefined, dbPath: join(dir, 'data', 'center.db'), understanding: { enabled: false } }));
+  writeFileSync(join(conf, 'config.json'), JSON.stringify({ ...config, listen: '127.0.0.1', collectors: undefined, dbPath: join(dir, 'data', 'center.db'), understanding: { enabled: false } }));
 }
 
 test('Reloading the contribution releases the previous listener, subscriptions and timers.', async () => {

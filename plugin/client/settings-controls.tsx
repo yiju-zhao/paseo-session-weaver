@@ -39,13 +39,15 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
   const remote = useRemoteConnection({ hostId });
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [revealedPairing, setRevealedPairing] = useState<string | null>(null);
+  const [revealedFingerprint, setRevealedFingerprint] = useState(false);
 
   async function toggleNetwork(allowNetwork: boolean) {
     setRevealedPairing(null);
+    setRevealedFingerprint(false);
     const next = await remote.setNetwork(allowNetwork);
     if (!next) return;
     remote.setNotice(allowNetwork
-      ? `Host center is now reachable on 0.0.0.0:${next.localPort ?? 7718}.`
+      ? `Host center is now reachable over HTTPS on 0.0.0.0:${next.localPort ?? 7718}.`
       : `Host center is now restricted to 127.0.0.1:${next.localPort ?? 7718}.`);
   }
 
@@ -72,31 +74,37 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
     if (next) setRevealedToken(next.localToken ?? null);
   }
 
+  async function copyFingerprint(fp: string) {
+    setRevealedFingerprint((open) => !open);
+    const copied = await copyToClipboard(fp);
+    if (copied) remote.setNotice('TLS certificate SHA-256 fingerprint copied to clipboard.');
+  }
+
   const { state, busy, notice } = remote;
   const error = remote.error || remote.loadError;
   const networkEnabled = Boolean(state?.localListen && !isLoopbackListen(state.localListen));
   const badge = !state
     ? <SettingsBadge dot tone="muted" label="Checking" />
     : networkEnabled
-      ? <SettingsBadge dot tone="success" label="Pairing ready" />
+      ? <SettingsBadge dot tone="success" label="HTTPS ready" />
       : <SettingsBadge dot tone="muted" label="Loopback only" />;
 
   return <SettingsSection
     title="Client host pairing"
-    description="Share this Host Mode center with other Paseo hosts (such as mbp or gx10). Switch those hosts to Client Mode and paste one sw-pair:// code."
+    description="Share this Host Mode center over HTTPS with other Paseo hosts (such as mbp or gx10). Switch those hosts to Client Mode and paste one sw-pair:// code."
     trailing={badge}>
     {!state ? <SettingsRow label="Checking network settings…" error={error || undefined} /> : <>
       <SettingsRow
         label="Listening address"
         hint={state.localPort
-          ? `${state.localListen ?? '0.0.0.0'}:${state.localPort}${state.suggestedLocalUrl ? ` · suggested URL ${state.suggestedLocalUrl}` : ''}`
+          ? `${state.localListen ?? '0.0.0.0'}:${state.localPort}${networkEnabled ? ' · HTTPS (TLS 1.2+)' : ' · HTTP (loopback)'}${state.suggestedLocalUrl ? ` · suggested URL ${state.suggestedLocalUrl}` : ''}`
           : 'Starting local center…'}
         error={error || undefined}
       />
       {!!notice && <SettingsRow label={notice} />}
       <SettingsSwitch
         label="Accept client hosts"
-        hint="Listen on 0.0.0.0 so Client Mode machines can connect and auto-push sessions. Keep off for loopback-only access."
+        hint="Listen on 0.0.0.0 over HTTPS (TLS 1.2+ with a locally generated self-signed certificate) so Client Mode machines can connect and auto-push sessions. Keep off for loopback-only access."
         disabled={busy || !state.localPort}
         value={networkEnabled}
         onValueChange={value => void toggleNetwork(value)}
@@ -104,8 +112,8 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
       <SettingsAction
         label="One-click pairing code"
         hint={networkEnabled
-          ? `Bundles ${state.suggestedLocalUrl ?? 'this center URL'} and bearer token into one sw-pair:// code.`
-          : 'Turn on Accept client hosts above so other machines can reach this address.'}
+          ? `Bundles ${state.suggestedLocalUrl ?? 'this HTTPS center URL'}, bearer token, and TLS certificate fingerprint into one sw-pair:// code.`
+          : 'Turn on Accept client hosts above to enable HTTPS and generate a pairing code for other machines.'}
         actionLabel={revealedPairing ? 'Hide code' : 'Copy pairing code'}
         disabled={busy || !state.localTokenLast4}
         onPress={() => void toggleRevealPairing()}
@@ -115,6 +123,20 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
           <Text selectable style={[{ ...font(-1), color: colors.foreground, maxWidth: '100%' }, WEB_BREAK_ALL]}>{revealedPairing}</Text>
         </View>
       </SettingsRow>}
+      {networkEnabled && state.localCertFingerprint && <>
+        <SettingsAction
+          label="TLS certificate fingerprint"
+          hint={`SHA-256 ${state.localCertFingerprint.slice(0, 16)}…${state.localCertFingerprint.slice(-8)} (embedded automatically in sw-pair://; needed only for manual HTTPS setup).`}
+          actionLabel={revealedFingerprint ? 'Hide SHA-256' : 'Copy SHA-256'}
+          disabled={busy}
+          onPress={() => void copyFingerprint(state.localCertFingerprint!)}
+        />
+        {revealedFingerprint && <SettingsRow label="TLS SHA-256 fingerprint (select to copy)" hint="Paste into the optional fingerprint field when pairing manually without a CA-trusted proxy.">
+          <View style={{ width: '100%', minWidth: 0 }}>
+            <Text selectable style={[{ ...font(-1), color: colors.foreground, maxWidth: '100%' }, WEB_BREAK_ALL]}>{state.localCertFingerprint}</Text>
+          </View>
+        </SettingsRow>}
+      </>}
       <SettingsAction
         label="Bearer token"
         hint={state.localTokenLast4 ? `Token ending in ••••${state.localTokenLast4} (for manual setup or API access).` : 'Generated when the local center starts.'}
@@ -141,6 +163,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
   const [draftPairing, setDraftPairing] = useState('');
   const [draftUrl, setDraftUrl] = useState('');
   const [draftToken, setDraftToken] = useState('');
+  const [draftCertSha256, setDraftCertSha256] = useState('');
 
   const { state, busy, notice } = remote;
   const error = remote.error || remote.loadError;
@@ -155,7 +178,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
 
   const isConnectedClient = state?.mode === 'remote';
   const showForm = !isConnectedClient || editing;
-  const draft = { manual: manualFields, pairingCode: draftPairing, url: draftUrl, token: draftToken };
+  const draft = { manual: manualFields, pairingCode: draftPairing, url: draftUrl, token: draftToken, certSha256: draftCertSha256 };
   const urlMatchesSaved = isConnectedClient && sameRemoteUrl(draftUrl, state?.remoteUrl);
   const canSubmitDraft = canSubmitRemoteDraft({ ...draft, isConnectedClient, savedRemoteUrl: state?.remoteUrl });
 
@@ -172,6 +195,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
     setEditing(false);
     setDraftPairing('');
     setDraftToken('');
+    setDraftCertSha256('');
     remote.setNotice(`Connected to ${next.remoteUrl} in Client Mode. Local database stopped; this host’s sessions will sync automatically.`);
   }
 
@@ -192,7 +216,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
         disabled={busy}
       />
     ) : <>
-      <SettingsInput label="Host center URL" hint="Example: http://100.x.y.z:7718 or http://mac-mini:7718"
+      <SettingsInput label="Host center URL" hint="Example: https://100.x.y.z:7718 or https://center.example.com (plain http:// is allowed for localhost only)"
         initialValue={draftUrl} onChangeText={setDraftUrl} disabled={busy} />
       <SettingsInput label="Host bearer token"
         hint={urlMatchesSaved && state?.remoteTokenLast4
@@ -201,6 +225,11 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
             ? 'URL changed — enter a fresh bearer token or paste a sw-pair:// pairing code for the new center.'
             : 'Reveal the bearer token under Settings → System on your Host Mode machine.'}
         initialValue="" secureTextEntry onChangeText={setDraftToken} disabled={busy} />
+      <SettingsInput label="TLS certificate fingerprint (optional)"
+        hint={urlMatchesSaved && state?.remoteCertPinned
+          ? 'Leave blank to keep the pinned SHA-256 certificate fingerprint for this URL.'
+          : 'Required for self-signed HTTPS Host Mode centers (auto-filled by sw-pair://). Leave blank for CA-trusted HTTPS endpoints.'}
+        initialValue={draftCertSha256} onChangeText={setDraftCertSha256} disabled={busy} />
     </>}
     <SettingsAction
       label={manualFields ? 'Have a one-click pairing code?' : 'Prefer typing URL and token separately?'}
@@ -231,14 +260,14 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
     <SettingsSection
       title={isConnectedClient ? 'Host center connection' : 'Connect to a Host Mode center'}
       description={isConnectedClient
-        ? 'All Session Maps, Project Briefs, and board views on this host forward to your primary Host Mode center with zero duplicate database or token usage.'
+        ? 'All Session Maps, Project Briefs, and board views on this host forward to your primary Host Mode center over HTTPS with zero duplicate database or token usage.'
         : 'Paste the sw-pair:// code from your primary Host Mode machine to turn this machine into a lightweight Client Mode companion.'}
       trailing={badge}>
       {!state ? <SettingsRow label="Checking connection…" error={error || undefined} /> : <>
         {isConnectedClient && <>
           <SettingsRow
             label={state.remoteConnected ? `Connected to ${state.remoteServerId || 'Host Mode center'}` : 'Host Mode center unreachable'}
-            hint={`${state.remoteUrl}${state.remoteTokenLast4 ? ` · token ••••${state.remoteTokenLast4}` : ''}\n${collectionHint}`}
+            hint={`${state.remoteUrl}${state.remoteTokenLast4 ? ` · token ••••${state.remoteTokenLast4}` : ''}${state.remoteCertPinned ? ' · TLS cert pinned' : ''}\n${collectionHint}`}
             error={error || state.remoteError || undefined}
           />
           {!!notice && <SettingsRow label={notice} />}
@@ -252,6 +281,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
                 setDraftPairing('');
                 setDraftUrl(state.remoteUrl);
                 setDraftToken('');
+                setDraftCertSha256('');
                 setManualFields(false);
                 bumpForm(v => v + 1);
               }
@@ -326,7 +356,7 @@ export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'ho
     : !connected
       ? `Waiting to reach ${state.remoteUrl || 'Host Mode center'}. Local sessions queue and push automatically once online.`
       : collectionMode === 'push'
-        ? `Auto-pushing sessions from this device to ${state.remoteUrl} over Bearer-authenticated HTTP.`
+        ? `Auto-pushing sessions from this device to ${state.remoteUrl} over Bearer-authenticated HTTPS.`
         : collectionMode === 'collected_by_primary'
           ? `Your Host Mode center (${state.remoteUrl}) already collects this device directly — no duplicate push needed.`
           : `Negotiating automatic session sync with ${state.remoteUrl}…`;
