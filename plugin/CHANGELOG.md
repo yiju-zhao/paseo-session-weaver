@@ -1,3 +1,8 @@
+**December 10, 2026 · v0.2.12 — New Features & Improvements**
+
+- **session-map**: Add one-click Regroup Outline to compress long chapter timelines.
+- **settings**: Unify host role and status badges and clarify multi-host setup.
+
 **December 9, 2026 · v0.2.11 — Native Ask Steward Workbench, First-Principles Settings & Connected-Only Paseo Hosts**
 
 - **Native Ask Steward Workbench & Paseo History**: Replaced the timeline hook with a native, persistent Ask Steward workbench that docks across Dashboard navigation, runs Steward agents in the background (excluded from session collection), restores Paseo-backed chat history with live streaming/tool status and inline permission approvals, and adds richer interactive tables, tabs, charts, and flow rendering.
