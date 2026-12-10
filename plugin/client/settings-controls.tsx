@@ -754,8 +754,13 @@ export function HostSettings({ host }: PluginSurfaceProps) {
         : row.selected && row.syncState
           ? row.syncState === 'ok'
           : row.directoryStatus === 'online';
+      const roleLabel = row.kind === 'local'
+        ? 'This host'
+        : row.kind === 'client_push'
+          ? 'Client push'
+          : 'Paired';
       const statusBadge = row.kind === 'client_push'
-        ? { label: 'Client push', tone: 'success' as SettingsTone }
+        ? { label: 'Online', tone: 'success' as SettingsTone }
         : row.selected && row.syncState
           ? (SYNC_STATUS_LABEL[row.syncState] ?? { label: row.syncState, tone: 'muted' as SettingsTone })
           : (DIRECTORY_STATUS_LABEL[row.directoryStatus] ?? { label: row.directoryStatus, tone: 'muted' as SettingsTone });
@@ -793,7 +798,7 @@ export function HostSettings({ host }: PluginSurfaceProps) {
                 <Text numberOfLines={1} style={{ ...font(), fontWeight: '500', color: row.selected ? colors.foreground : colors.foregroundMuted, flexShrink: 1 }}>
                   {row.label}
                 </Text>
-                {row.kind === 'local' && <SettingsBadge tone="muted" label="This host" />}
+                <SettingsBadge tone="muted" label={roleLabel} />
                 <SettingsBadge dot tone={statusBadge.tone} label={statusBadge.label} />
                 {summary?.paused && <SettingsBadge tone="muted" label="Weaving paused" />}
               </View>

@@ -138,9 +138,23 @@ Paseo 从 **0.19.0** 开始将配置键名统一为 `daemon.tools.enabled`，不
 - 如果 `~/.paseo/config.json` 中手动将 `daemon.mcp.enabled` 设为 `false`，需先改回 `true` 并重启 Paseo daemon。
 - 如果在 Paseo 中选用 **OpenCode** 跑分析或 Steward，还需要 **OpenCode `>= 2.0.10`** 以支持 Paseo OpenCode v2 工具桥接。
 
-### 接入其他机器（Client Mode）
+### 多机接入方式与选型（直连拉取 vs Client Mode）
+
+只需要在 **1 台常开主机** 上运行 **Host Mode（主中心）**（承载唯一 SQLite 数据库与分析模型），其余机器按角色选择下面两种接入方式即可：
+
+| 接入方式 | 适合什么机器 | 对方是否需要装插件 | 聊天框原生 `Map` / `Project Brief` | 网络与维护特点 |
+| --- | --- | --- | --- | --- |
+| **方式 A：直连拉取（`Paired`）** | 常开服务器、GPU 机、固定内网/Tailscale 主机 | **不需要**（只需跑 Paseo daemon 并与主中心配对） | 仅在主中心看板中查看（对方聊天框无原生按钮） | 维护最省心（升级只需升主中心一台），采集与历史导入全在主中心 **Sources** 统一开关 |
+| **方式 B：Client Mode 主动推送（`Client push`）** | 笔记本、经常休眠/换 Wi-Fi 的日常开发机 | 需要（装插件后切 **Client Mode**） | **支持**（本机聊天框原生 `Map` 按钮与工作区 `Project Brief`，零本地库、零重复 Token） | 只需辅助机**单向**访问主中心 `:7718`，无需反向配对；合盖唤醒自动续推 |
+| **组合：直连拉取 + Client Mode** | 既想主中心直连统一管控，又想在服务器聊天框里点原生 `Map` | 需要（切 **Client Mode**） | **支持** | 连上主中心后自动协商为 `collected_by_primary`，**保持直连拉取不重复推送** |
+
+#### 配置方式 A：直连拉取（在 Host Mode 主中心操作）
+1. 在主中心打开 **Settings → Sources → Paseo hosts**，点击 **Add Paseo host → Add host**（或对 Paseo App 中已在线的主机点 **Connect**），填入目标主机的 `host:port` 或 `paseo daemon pair` 配对链接。
+2. 打开该主机右侧的采集开关即可开始被动拉取。
+
+#### 配置方式 B：Client Mode 主动推送
 1. 在 **Host Mode** 机器打开 **Settings → System**，开启 **Accept client hosts**，点击 **Copy pairing code** 复制一键 **`sw-pair://`** 配对码。
-2. 在辅助机器安装 Session Weaver 后，在向导或 **Settings → General → Operating mode** 切换到 **Client Mode**，粘贴配对码并点击 **Connect** 即可。
+2. 在辅助机器安装 Session Weaver 后，在向导或 **Settings → General → Operating mode** 切换到 **Client Mode**，粘贴配对码并点击 **Connect** 即可（重复侧栏会自动隐藏）。
 
 > **网络安全提示**：配对码内含主中心的 Bearer `userToken`，默认连接使用 `http://`。在普通局域网上不经加密传输，跨不可信网络配对时请使用 **Tailscale** 等加密私网。
 

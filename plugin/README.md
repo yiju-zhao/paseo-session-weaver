@@ -48,11 +48,11 @@ paseo plugin reload task-manager
 - Progress is stored per host in `<stateRoot>/onboarding.json`. Closing with `X` hides the popup only on that device and adds a one-line **Finish setup** resume bar on Home. Re-open setup anytime from **Settings → General → Setup** or Command Center (`Session Weaver: Set up again`).
 
 ### Five Paseo-Native Settings Tabs
-1. **General** (`collection`): Launch/resume the Setup Guide, switch between **Host Mode (Primary)** and **Client Mode (Companion)**, check GitHub for newer releases, and open collapsible **Release notes** and **Overview & Reference**.
-2. **Sources**: Select which local or paired Paseo hosts to collect, opt into **Import past conversations** (closed/archived history) with live progress, and inspect sync coverage or trigger **Sync now**.
-3. **Projects**: Control **Context weaving & maps** — switch between **Auto** (continuous background weaving), **On-demand** (only weave opened Maps or manual triggers), and **Paused** (zero background model calls), skip provider rate-limit/overload cooldowns with **Resume now**, trigger **Weave now** for remaining sessions or **Retry** stopped maps, and manage custom **Areas**.
-4. **Models**: Enable analysis providers, load searchable/grouped model lists, assign models to **Session digest**, **Project curator**, **Stage review**, and **Steward**, and test each selected model with a live synthetic tool call.
-5. **System**: Enable **Accept client hosts** and copy one-click `sw-pair://` pairing codes (or reveal the bearer token), monitor/recover the SQLite database, and configure tool detail storage limits.
+1. **General** (`collection`): Launch/resume the Setup Guide, switch between **Host Mode (Primary)** and **Client Mode (Companion)**, and open **Release notes** and **Help**.
+2. **Sources**: Manage every connected Paseo host in one place (`This host`, `Paired` direct-pull daemons, and `Client push` companions — each with live sync timestamps, per-host weaving progress, and per-host `Pause/Resume`) plus compact **Sync & history** (past-conversation import progress, digest coverage, and **Sync now**).
+3. **Projects**: Purely **Context weaving & maps** — switch between **Auto** (continuous background weaving), **On-demand** (only weave opened Maps or manual triggers), and **Paused** (zero background model calls), choose **Map language**, skip cooldowns with **Resume now**, trigger **Weave now** or **Retry**, and manage custom **Areas**.
+4. **Models**: Enable analysis providers, inspect/enable local **Paseo tools**, load searchable/grouped model lists, configure reasoning `effort`, assign models to **Session digest**, **Project curator**, and **Steward**, and test each selected model with a live synthetic tool call.
+5. **System**: Enable **Accept client hosts** and copy one-click `sw-pair://` pairing codes (or reveal the bearer token), monitor/recover the SQLite database (with a collapsed **Disconnected host data** maintenance drawer when historical offline rows exist), and configure tool detail storage limits.
 
 ---
 
@@ -75,9 +75,10 @@ Secrets are written with `0600` permissions in the host's config directory (`~/.
 - **Config & secrets**: `$XDG_CONFIG_HOME/paseo-task-manager/<serverId>/config.json` (defaults to `~/.config/...`), created with `0600` permissions on first start (`port: 7718`, `listen: "127.0.0.1"` by default).
 - **Database & state**: `$XDG_STATE_HOME/paseo-task-manager/<serverId>/task-manager.db` (defaults to `~/.local/state/...`), paired with `database.json` identity tracking, per-source collector checkpoints/outboxes, and `onboarding.json`.
 
-### Host Mode vs Client Mode
-- **Host Mode (Primary)**: Runs the local SQLite database, HTTP/SSE server, MCP endpoint, and background analysis pipeline. Enable **Accept client hosts** in **Settings → System** to listen on `0.0.0.0` and generate a one-click `sw-pair://` pairing code.
-- **Client Mode (Companion)**: Starts no local SQLite database or model runner. Connects to the primary Host Mode center with `sw-pair://` (or URL + bearer token stored at `0600`), forwards board/Session Map RPCs and SSE updates, auto-pushes local Paseo sessions whenever the primary is not already collecting this host directly, and auto-hides the duplicate sidebar entry when the primary host is present in Paseo App.
+### Choosing Between Host Mode, Direct Pull & Client Mode
+- **Host Mode (Primary)**: Run on one always-on host to manage the single SQLite database, HTTP/SSE server, MCP endpoint, and background analysis pipeline. Enable **Accept client hosts** in **Settings → System** to listen on `0.0.0.0` and generate a one-click `sw-pair://` pairing code.
+- **Direct pull (`Paired`)**: Best for always-on servers and GPU boxes — pair the remote Paseo daemon in **Settings → Sources** and toggle collection on. **No plugin installation is required on the remote server** (lowest maintenance); add Client Mode there later only if you want native composer `Map` pills and `Project Brief` on that server.
+- **Client Mode (`Client push` companion)**: Best for laptops and daily workstations that sleep or change networks. Starts no local SQLite database or model runner (zero duplicate token spend), connects one-way via `sw-pair://` (or URL + `0600` bearer token, no reverse daemon pairing needed), adds native `Map` pills and `Project Brief`, and auto-hides the duplicate sidebar entry when the primary host is present in Paseo App. Auto-pushes local sessions when the primary is not directly pulling this host, or automatically negotiates `collected_by_primary` (zero duplicate pushes) if already pulled directly.
 - **Network transport**: Pairing links use `http://` with bearer authentication; use **Tailscale** or another encrypted private network across untrusted networks.
 
 ### Importing Past Conversations

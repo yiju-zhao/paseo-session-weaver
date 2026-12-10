@@ -48,11 +48,11 @@ paseo plugin reload task-manager
 - 向导进度按主机保存在 `<stateRoot>/onboarding.json`。点 `X` 仅在本机收起弹窗，并在 Home 顶部显示一行 **继续配置（Finish setup）**；随时也可从 **Settings → General → Setup** 或 ⌘K **Session Weaver: Set up again** 重新打开。
 
 ### 五个 Paseo 原生设置标签页
-1. **General**（保留 `collection` screenId）：启动或续配初始化向导、切换 **Host Mode（主中心）** / **Client Mode（伴侣端）**、检查 GitHub 新版本、按需展开 **Release notes** 与 **Overview & Reference**。
-2. **Sources**：勾选要采集的本机或已配对 Paseo 主机、按需开启 **Import past conversations** 导入历史对话并查看进度、查看同步覆盖率与触发 **Sync now**。
-3. **Projects**：控制 **Context weaving & maps** —— 在 **Auto（自动编织）**、**On-demand（仅打开 Map 或手动触发时编织）** 与 **Paused（完全暂停后台调用）** 之间切换，限流/过载冷却时可点 **Resume now** 跳过等待，也可随时 **Weave now** / **Retry**，并管理自定义 **Areas**。
-4. **Models**：启用分析 provider、加载可搜索与按子 provider 分组的模型列表、运行合成工具调用连通性 **Test**，并为 **Session digest**、**Project curator**、**Stage review** 与 **Steward** 分别指定模型。
-5. **System**：开启 **Accept client hosts** 并一键复制 `sw-pair://` 配对码（或查看 Bearer Token）、检查/恢复 SQLite 数据库状态，以及配置工具详情存储上限。
+1. **General**（保留 `collection` screenId）：启动或续配初始化向导、切换 **Host Mode（主中心）** / **Client Mode（伴侣端）**，以及查看 **Release notes** 与 **Help**。
+2. **Sources**：统一管理当前已连接的 Paseo 主机（`This host`、`Paired` 直连拉取主机与 `Client push` 伴侣推送端，均带实时同步时间、单机编织进度与单机 `Pause/Resume`），以及紧凑的 **Sync & history**（历史对话导入进度、Digest coverage 与 **Sync now**）。
+3. **Projects**：纯粹控制 **Context weaving & maps** —— 在 **Auto（自动编织）**、**On-demand（仅打开 Map 或手动触发时编织）** 与 **Paused（完全暂停后台调用）** 之间切换，选择 **Map language**，限流/过载冷却时可点 **Resume now**，也可 **Weave now** / **Retry**，并管理自定义 **Areas**。
+4. **Models**：启用分析 provider、自动检测/一键开启本机 **Paseo tools**、加载可搜索与分组的模型列表、配置推理强度（`effort`）、运行合成工具调用连通性 **Test**，并为 **Session digest**、**Project curator** 与 **Steward** 分别指定模型。
+5. **System**：开启 **Accept client hosts** 并一键复制 `sw-pair://` 配对码（或查看 Bearer Token）、检查/恢复 SQLite 数据库（如有已断开/遗留主机的本地历史数据，可在此展开 **Disconnected host data** 抽屉按需清理），以及配置工具详情存储上限。
 
 ---
 
@@ -75,9 +75,10 @@ paseo plugin reload task-manager
 - **配置与密钥**：`$XDG_CONFIG_HOME/paseo-task-manager/<serverId>/config.json`（默认 `~/.config/...`），首次启动自动以 `0600` 权限生成（默认端口 `7718`、仅监听 `127.0.0.1`）。
 - **数据库与状态**：`$XDG_STATE_HOME/paseo-task-manager/<serverId>/task-manager.db`（默认 `~/.local/state/...`），配套 `database.json` 身份校验、各来源采集检查点/outbox 与 `onboarding.json`。
 
-### Host Mode 与 Client Mode
-- **Host Mode（主中心）**：运行本地 SQLite 数据库、HTTP/SSE 服务、MCP 端点与后台理解流水线。在 **Settings → System** 开启 **Accept client hosts** 后监听 `0.0.0.0`，可一键复制 `sw-pair://` 配对码。
-- **Client Mode（伴侣端）**：不启动本地数据库与模型任务；通过 `sw-pair://` 配对码（或以 `0600` 权限保存的 URL 与 Bearer Token）连接主中心，转发看板/Session Map 请求与 SSE 实时事件；在主中心未直接采集本机时自动推送本机会话；且当主中心已在 Paseo App 连接时自动隐藏重复侧栏入口。
+### Host Mode、直连拉取与 Client Mode 选型
+- **Host Mode（主中心）**：在 1 台常开主机运行唯一 SQLite 数据库、HTTP/SSE 服务、MCP 端点与后台理解流水线。在 **Settings → System** 开启 **Accept client hosts** 后监听 `0.0.0.0`，可一键复制 `sw-pair://` 配对码。
+- **直连拉取（`Paired`）**：适合常开服务器/GPU 机，在主中心 **Settings → Sources** 配对目标 Paseo daemon 并开启采集即可，**对方无需安装插件**（零插件维护成本）；如需在对方聊天框看到原生 `Map` 按钮，再加装插件切到 Client Mode 即可。
+- **Client Mode（`Client push` 伴侣端）**：适合笔记本与日常开发机，不启动本地 SQLite 与模型任务，零重复 Token 消耗；通过 `sw-pair://` 单向接入主中心（免反向配对），在本机提供原生 `Map` 按钮与 `Project Brief` 并自动隐藏重复侧栏。当主中心未直连拉取本机时自动推送会话；若主中心已直连勾选了本机，则自动协商为 `collected_by_primary`，保持直连拉取且不重复推送。
 - **传输说明**：多机直连采用带 Bearer 鉴权的 `http://`，跨不可信网络时请通过 **Tailscale** 等加密私网连接。
 
 ### 导入历史对话

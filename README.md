@@ -138,9 +138,23 @@ The Paseo CLI configuration key changed in Paseo **0.19.0**:
 - If `daemon.mcp.enabled` was explicitly set to `false` in `~/.paseo/config.json`, set it back to `true` and restart the Paseo daemon.
 - If using **OpenCode** as a Paseo provider, **OpenCode `>= 2.0.10`** is also required for Paseo's OpenCode v2 tool bridge.
 
-### Adding a Secondary Machine (Client Mode)
+### Connecting Multiple Machines (Direct Pull vs Client Mode)
+
+Run **Host Mode (Primary)** on **one always-on machine** (hosting the single SQLite database and analysis models), then connect other machines based on how you use them:
+
+| Connection method | Best for | Plugin needed on remote host? | Native composer `Map` & `Project Brief` | Networking & maintenance |
+| --- | --- | --- | --- | --- |
+| **Option A — Direct pull (`Paired`)** | Always-on servers, GPU boxes, fixed LAN/Tailscale hosts | **No** (just a paired Paseo daemon) | View maps from the primary dashboard (no local pill on the remote composer) | Lowest maintenance (update only the primary); collection toggle and history import stay centralized in **Sources** |
+| **Option B — Client Mode auto-push (`Client push`)** | Laptops and daily workstations that sleep or roam across networks | Yes (installed in **Client Mode**) | **Yes** (native `Map` pill & workspace `Project Brief`, zero local DB or duplicate token spend) | Only needs **one-way** access to the primary center (`:7718`)—no reverse daemon pairing; auto-resumes push after sleep |
+| **Combined — Direct pull + Client Mode** | Always-on servers where you also chat interactively and want native `Map` pills | Yes (in **Client Mode**) | **Yes** | Automatically negotiates `collected_by_primary` so the primary keeps pulling directly with **zero duplicate pushes** |
+
+#### Setting up Option A — Direct Pull (from your Host Mode machine)
+1. Open **Settings → Sources → Paseo hosts** on your primary machine, click **Add Paseo host → Add host** (or **Connect** on an online host shown from Paseo App), and enter `host:port` or a `paseo daemon pair` link.
+2. Turn on the host's collection toggle.
+
+#### Setting up Option B — Client Mode Auto-Push
 1. On your **Host Mode** machine, open **Settings → System**, enable **Accept client hosts**, and click **Copy pairing code** (`sw-pair://`).
-2. On the secondary machine, install Session Weaver, pick **Client Mode** in the Setup Guide (or **Settings → General → Operating mode**), paste the pairing code, and click **Connect**.
+2. On the secondary machine, install Session Weaver, pick **Client Mode** in the Setup Guide (or **Settings → General → Operating mode**), paste the pairing code, and click **Connect** (the duplicate sidebar entry hides automatically).
 
 > **Network note**: The pairing code embeds the primary center's bearer `userToken` and uses `http://`. Traffic travels unencrypted on a plain LAN—use **Tailscale** or another encrypted overlay network when connecting across untrusted networks.
 

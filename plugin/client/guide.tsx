@@ -39,9 +39,9 @@ const ZH_MESSAGES = {
 
   // Step titles & leads
   stepModeTitle: '选择这台机器的运行模式',
-  stepModeLead: '1 台常开主机开 Host Mode 即可管理全部主机；仅在需要本机聊天框原生 Map 按钮的其他常用机上开启 Client Mode。',
+  stepModeLead: '1 台常开主机开 Host Mode 即可直连拉取已配对服务器（对方无需装插件）；笔记本或需要本机原生 Map 按钮的机器装插件选 Client Mode 自动推送，若已直连则自动去重。',
   stepSourcesTitle: '选择要采集的主机',
-  stepSourcesLead: '勾选要同步会话的 Paseo 主机，修改会立即保存。之后随时可在 Sources 中增删或配对新主机。',
+  stepSourcesLead: '勾选由主中心直连拉取的 Paseo 主机（对方只需配对 Paseo daemon，无需装插件）。笔记本等常用机可用 Client Mode 自动推送并在本机获得原生 Map 按钮。',
   stepPairTitle: '连接到 Host Mode 主中心',
   stepPairLead: '在你的 Host Mode 主机打开 Settings → System 点击「Copy pairing code」，粘贴到下方即可完成配对。',
   stepModelsTitle: '启用并验证分析模型',
@@ -51,11 +51,11 @@ const ZH_MESSAGES = {
 
   // Mode cards
   modeHeading: '运行模式',
-  modeHint: '1 台常开主机开 Host Mode 就能查看全部主机；需要本机聊天框 Map 按钮的辅助机选 Client Mode。',
+  modeHint: '1 台常开主机开 Host Mode 直连拉取服务器；笔记本或需本机原生 Map 按钮的机器选 Client Mode（免反向配对，与直连叠加也不重复采集）。',
   hostModeTitle: 'Host Mode（主中心）',
-  hostModeDesc: '运行唯一 SQLite 数据库、采集器与模型分析，提供统一看板；也可生成 sw-pair:// 配对码供其他主机接入。',
-  clientModeTitle: 'Client Mode（可选伴侣）',
-  clientModeDesc: '不建本地库、不重复消耗 Token，自动隐藏重复侧栏、自动推送本机会话，并在本机聊天框上方提供原生 Map 按钮。',
+  hostModeDesc: '运行唯一 SQLite 数据库、采集器与模型分析。可直连拉取已配对远程服务器（对方免装插件），也可生成 sw-pair:// 配对码供 Client Mode 主机接入。',
+  clientModeTitle: 'Client Mode（伴侣端 / 主动推送）',
+  clientModeDesc: '适合笔记本与日常开发机：不建本地库、不重复花 Token，提供本机聊天框原生 Map 按钮与 Project Brief；免反向配对自动推送会话（若已被主中心直连拉取则自动去重）。',
   modeActiveBadge: '当前运行',
   modePreviewBadge: '切换预览',
   modeRecommended: '主用机器推荐',
@@ -71,7 +71,7 @@ const ZH_MESSAGES = {
   sourcesNoneSelected: '尚未选择主机（可先跳过，之后在 Sources 中选择）',
   sourcesImportClosed: '导入已关闭和已归档的历史对话',
   sourcesImportClosedHint: '默认只同步元数据；开启后可加载历史消息，不发送提示词也不产生模型费用。',
-  sourcesMoreHint: '需要配对新的远程 Paseo 守护进程？稍后可在 Settings → Sources 中手动添加。',
+  sourcesMoreHint: '常开服务器可在 Settings → Sources 直接配对拉取（免装插件）；笔记本等辅助机可在 Settings → System 复制 sw-pair:// 以 Client Mode 接入。',
 
   // Pair step
   pairCodeLabel: '配对码（sw-pair://）',
@@ -117,8 +117,8 @@ const ZH_MESSAGES = {
   tourBriefLine: '在代码工作区右侧打开「Project Brief」标签，随时查看当前仓库关联的进行中项目、下一步与关键决策。',
   tourReviewTitle: 'Weekly Review 与 Ask Steward',
   tourReviewLine: 'Home 顶部栏或 ⌘K 打开：每周复盘审计 AI 更新，或用 Ask Steward 带证据引用跨项目提问。',
-  tourPairingTitle: '多机 Client Mode（可选）',
-  tourPairingLine: '想在笔记本或其他常用机也拥有原生 Map 按钮？去 Settings → System 复制一条 sw-pair:// 配对码即可。',
+  tourPairingTitle: '多机接入：直连拉取 vs Client Mode',
+  tourPairingLine: '常开服务器在 Settings → Sources 配对即可直连拉取（免装插件）；笔记本或需要本机原生 Map 按钮的机器，在 Settings → System 复制 sw-pair:// 用 Client Mode 自动推送（与直连叠加自动去重）。',
 
   // Done facts
   doneFactHostMode: '运行模式：Host Mode（主中心）',
@@ -183,7 +183,7 @@ const ZH_MESSAGES = {
   cardReviewBody: '逐一审计 AI 对 Focus 项目做的变更，支持一键撤销、锁定字段和快速调整 P0–P3 优先级。',
   cardStewardTitle: 'Ask Steward 与多机模式',
   cardStewardWhere: '「Ask Steward」/ Host & Client Mode',
-  cardStewardBody: '带可点击证据引用的跨项目问答（操作 Agent 前强制二次确认）；1 台 Host Mode + 可选 Client Mode，左侧只保留一个统一入口。',
+  cardStewardBody: '带证据引用的跨项目问答；多机选型：服务器可在 Sources 直连拉取（免装插件），笔记本/常用机用 Client Mode 免反向配对自动推送并获得原生 Map（叠加自动去重）。',
   openSettingsLink: '前往 Settings →',
 } as const;
 
@@ -219,9 +219,9 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
 
   // Step titles & leads
   stepModeTitle: 'Choose how this machine runs',
-  stepModeLead: 'One always-on Host Mode machine covers every host in the dashboard; use Client Mode on extra machines where you want native Map pills above composers.',
+  stepModeLead: 'Run Host Mode on one always-on machine to pull directly from paired servers (no plugin needed there); use Client Mode on laptops or machines where you want native Map pills — auto-pushes without reverse pairing and deduplicates if already pulled.',
   stepSourcesTitle: 'Choose hosts to collect',
-  stepSourcesLead: 'Pick which Paseo hosts to sync. Selections save right away and can be changed anytime in Sources.',
+  stepSourcesLead: 'Pick paired Paseo hosts for direct pull (remote servers need no plugin installed). Laptops and extra daily machines can join via Client Mode for auto-push and native Map pills.',
   stepPairTitle: 'Connect to your Host Mode center',
   stepPairLead: 'Open Settings → System on your Host Mode machine, click Copy pairing code, and paste it below.',
   stepModelsTitle: 'Enable and test a model provider',
@@ -231,11 +231,11 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
 
   // Mode cards
   modeHeading: 'Operating mode',
-  modeHint: 'One Host Mode machine covers all hosts; install Client Mode only where you want native Map pills above composers.',
+  modeHint: 'Host Mode pulls paired servers directly (zero remote plugin setup); Client Mode fits laptops or any machine where you want native Map pills (auto-deduplicated if already pulled).',
   hostModeTitle: 'Host Mode (Primary)',
-  hostModeDesc: 'Runs the single SQLite database, session collectors, analysis models, and unified dashboard. Can also generate sw-pair:// codes for companions.',
-  clientModeTitle: 'Client Mode (Optional Companion)',
-  clientModeDesc: 'No local database or duplicate token spend. Auto-hides the duplicate sidebar, auto-pushes local sessions, and adds native Map pills here.',
+  hostModeDesc: 'Runs the single SQLite database, session collectors, and analysis models. Pulls directly from paired servers (no plugin required there) and issues sw-pair:// codes for Client Mode companions.',
+  clientModeTitle: 'Client Mode (Companion / Auto-Push)',
+  clientModeDesc: 'Best for laptops & daily machines: zero local DB or duplicate token spend, adds native Map pills & Project Brief here, and auto-pushes sessions with no reverse pairing (deduplicates automatically if already pulled by the primary).',
   modeActiveBadge: 'Active',
   modePreviewBadge: 'Switch',
   modeRecommended: 'Recommended for main host',
@@ -251,7 +251,7 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
   sourcesNoneSelected: 'No hosts selected yet (you can continue and pick hosts later in Sources)',
   sourcesImportClosed: 'Import past conversations',
   sourcesImportClosedHint: 'Metadata is collected by default. Enable to load closed/archived history without prompting agents or incurring model charges.',
-  sourcesMoreHint: 'Need to register another Paseo daemon? You can pair hosts manually anytime in Settings → Sources.',
+  sourcesMoreHint: 'Pair always-on servers directly under Settings → Sources (no plugin needed there); connect laptops via Settings → System sw-pair:// in Client Mode.',
 
   // Pair step
   pairCodeLabel: 'Pairing code (sw-pair://)',
@@ -297,8 +297,8 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
   tourBriefLine: 'Open the Project Brief workspace tab beside your code for linked projects, next steps, and key decisions.',
   tourReviewTitle: 'Weekly Review & Ask Steward',
   tourReviewLine: 'From Home’s top bar or ⌘K: audit AI edits weekly, or ask cross-project questions with clickable citations.',
-  tourPairingTitle: 'Multi-host Client Mode (optional)',
-  tourPairingLine: 'Want native Map pills on another machine? Open Settings → System to copy one sw-pair:// pairing code.',
+  tourPairingTitle: 'Multi-host: Direct pull vs Client Mode',
+  tourPairingLine: 'Pair always-on servers in Settings → Sources for zero-install direct pull; connect laptops or machines needing native Map pills via Settings → System sw-pair:// in Client Mode (auto-deduplicated if combined).',
 
   // Done facts
   doneFactHostMode: 'Mode: Host Mode (Primary)',
@@ -363,7 +363,7 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
   cardReviewBody: 'Audit AI updates across Focus projects, undo unwanted edits, lock curated fields, and adjust P0–P3 priorities.',
   cardStewardTitle: 'Ask Steward & Multi-Host',
   cardStewardWhere: 'Ask Steward · Host & Client Mode',
-  cardStewardBody: 'Ask cross-project questions with clickable citations (every agent action requires your confirmation); run 1 Host Mode machine + optional Client Mode companions with one sidebar entry.',
+  cardStewardBody: 'Ask cross-project questions with clickable citations. Multi-host tip: pair always-on servers in Sources for direct pull (no plugin needed), or use Client Mode on laptops for auto-push + native Map pills (auto-deduplicated if combined).',
   openSettingsLink: 'Open Settings →',
 };
 
