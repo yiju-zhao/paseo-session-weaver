@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import type { ToolInfo } from '../shared/ingest-v2.ts';
 import type { Chapter, SessionMap } from './session-map.ts';
+import { extractSessionResources, type SessionResource } from './session-resources.ts';
 
 // Extracts high-signal, item-level navigation nodes for each chapter of a Session Map so clicking any Level-2
 // roadmap item scrolls Paseo's conversation window directly to that exact message/tool/event instead of the start
@@ -114,7 +115,8 @@ function stripMarkdown(line: string): string {
       .replace(/^(?:[-*+]|\d+[.)])\s+/, '')
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
       .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
-      .replace(/[`*_~]+/g, '')
+      .replace(/[`*~]+/g, '')
+      .replace(/(^|[\s([{"'])_+|_+(?=$|[\s.,;:!?)\]}"'])/g, '$1')
       .replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, ' '),
   );
 }
@@ -461,6 +463,44 @@ export function extractTurnNodes(
   return nodes;
 }
 
+const FILE_OR_LINK_TOOL_RE = /^(?:write_file|write|create_file|write_to_file|edit_file|edit|multiedit|multi_replace_file_content|replace_file_content|patch_file|apply_patch|str_replace_editor|str_replace_based_edit_tool|notebookedit)$|(?:image[-_]?gen|generate_image|browser_screenshot|subscribe_change_request|create_pull_request|pull_request)/i;
+
+/** Keeps path/URL metadata from large write/edit/patch tool inputs without retaining multi-kilobyte file contents. */
+function compactToolInput(name: string, rawInput: string | undefined, preview: string | undefined): string {
+  if (!rawInput) return preview ?? '';
+  if (SUBAGENT_TOOL_RE.test(name) || QUESTION_TOOL_RE.test(name)) return rawInput;
+  if (FILE_OR_LINK_TOOL_RE.test(name)) {
+    if (rawInput.length <= 1024) return rawInput;
+    const pathMatch = rawInput.match(/"(?:Path|path|file_path|FilePath|TargetFile|target_file|filename|absolute_path|url)"\s*:\s*"([^"\\\n]{2,260})"/);
+    const patchHeaders = rawInput.match(/^\*\*\*\s+(?:Add|Update)\s+File:\s+[^\r\n]+$/gm);
+    if (patchHeaders && patchHeaders.length > 0) return patchHeaders.slice(0, 12).join('\n');
+    if (pathMatch) return `{${pathMatch[0]}}`;
+    return Array.from(rawInput).slice(0, 480).join('');
+  }
+  return preview ?? Array.from(rawInput).slice(0, 240).join('');
+}
+
+/** Retains both head and tail of long shell/image tool outputs so PR URLs and generated paths at the end survive. */
+function compactToolOutput(rawOutput: string | undefined): string {
+  if (!rawOutput) return '';
+  if (rawOutput.length <= 600) return rawOutput;
+  const chars = Array.from(rawOutput);
+  if (chars.length <= 600) return rawOutput;
+  return `${chars.slice(0, 240).join('')}\n…\n${chars.slice(-300).join('')}`;
+}
+
+/** Loads the latest recorded working directory for a session (if any) to normalize workspace-relative paths. */
+export function loadSessionCwd(db: DatabaseSync, sessionKey: string): string | null {
+  try {
+    const row = db
+      .prepare("SELECT cwd FROM session_sources WHERE session_key=? AND cwd IS NOT NULL AND trim(cwd)!='' ORDER BY rowid DESC LIMIT 1")
+      .get(sessionKey) as { cwd: string } | undefined;
+    return row?.cwd?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Loads all items for one session in a single indexed pass over `context_turn_events`. */
 export function loadSessionItemsByTurn(db: DatabaseSync, sessionKey: string): Map<number, ParsedItem[]> {
   const rows = db
@@ -484,11 +524,8 @@ export function loadSessionItemsByTurn(db: DatabaseSync, sessionKey: string): Ma
         tool: tool
           ? {
             name: tool.name,
-            // Keep full input for structured JSON tools (subagent/question) so Role/question fields after long Prompts aren't truncated.
-            input: (SUBAGENT_TOOL_RE.test(tool.name) || QUESTION_TOOL_RE.test(tool.name)) && tool.input
-              ? tool.input
-              : (meta.input_preview ?? Array.from(tool.input ?? '').slice(0, 240).join('')),
-            output: Array.from(tool.output ?? '').slice(0, 240).join(''),
+            input: compactToolInput(tool.name, tool.input, meta.input_preview),
+            output: compactToolOutput(tool.output),
             error: Array.from(tool.error ?? '').slice(0, 240).join(''),
             status: tool.status,
             exit_code: tool.exit_code,
@@ -503,8 +540,9 @@ export function loadSessionItemsByTurn(db: DatabaseSync, sessionKey: string): Ma
 
 const turnNumber = (address: string): number => Number.parseInt(address.split('#')[1], 10);
 
-/** Selects concise, high-signal nodes for a single chapter, auto-condensing massive autonomous/heartbeat chapters. */
-function selectChapterNodes(
+/** Selects concise, high-signal nodes for a single chapter, auto-condensing massive autonomous/heartbeat chapters
+ * while always preserving verbatim assistant-reply anchors for every `key_moment` and `outcome` turn. */
+export function selectChapterNodes(
   sessionAddress: string,
   chapter: Chapter,
   byTurn: Map<number, ParsedItem[]>,
@@ -518,10 +556,32 @@ function selectChapterNodes(
   turnsInChapter.sort((a, b) => a - b);
   if (turnsInChapter.length === 0) return [];
 
-  // Long autonomous / heartbeat chapters (e.g. 150 monitoring turns): focus on real human turns, subagent/question
-  // turns, key_moment turns, and the chapter's closing turn so the sidebar stays crisp and scannable.
+  const momentTurns = new Set(chapter.key_moments.map((km) => turnNumber(km.turn)));
+  const outcomeTurns = new Set(chapter.outcome.sources.map(turnNumber));
+  const citedTurns = new Set<number>([...momentTurns, ...outcomeTurns]);
+
+  /** Guarantees every cited key-moment / outcome turn keeps its verbatim assistant reply anchor when trimming. */
+  const keepWithinBudget = (nodes: readonly SessionRoadmapNode[]): SessionRoadmapNode[] => {
+    if (nodes.length <= MAX_CHAPTER_NODES) return [...nodes];
+    const pinnedKeys = new Set<string>();
+    for (const turn of citedTurns) {
+      const turnNodes = nodes.filter((node) => node.turn === turn);
+      const reply = turnNodes.findLast((node) => node.kind === 'output');
+      if (reply) pinnedKeys.add(reply.key);
+      const failed = turnNodes.find((node) => node.kind === 'tool' && node.status === 'failed');
+      if (failed && chapter.key_moments.some((km) => km.kind === 'failure' && turnNumber(km.turn) === turn)) {
+        pinnedKeys.add(failed.key);
+      }
+    }
+    const remainingBudget = Math.max(0, MAX_CHAPTER_NODES - pinnedKeys.size);
+    const nonPinned = nodes.filter((node) => !pinnedKeys.has(node.key));
+    const tailKeys = new Set(nonPinned.slice(-remainingBudget).map((node) => node.key));
+    return nodes.filter((node) => pinnedKeys.has(node.key) || tailKeys.has(node.key));
+  };
+
+  // Long autonomous / heartbeat / regrouped chapters: focus on real human turns, subagent/question turns,
+  // key_moment/outcome reply anchors, and the chapter's closing turn so the sidebar stays crisp and scannable.
   if (turnsInChapter.length > AUTONOMOUS_TURN_THRESHOLD) {
-    const momentTurns = new Set(chapter.key_moments.map((km) => turnNumber(km.turn)));
     const momentByTurn = new Map<number, Chapter['key_moments'][number]>();
     for (const km of chapter.key_moments) if (!momentByTurn.has(turnNumber(km.turn))) momentByTurn.set(turnNumber(km.turn), km);
 
@@ -536,18 +596,22 @@ function selectChapterNodes(
       }
       if (momentTurns.has(n)) {
         const km = momentByTurn.get(n)!;
-        // Anchor the LLM-distilled milestone directly to the matching item (error/tool for failure, final output otherwise).
-        const preferred = km.kind === 'failure'
-          ? (turnNodes.find((node) => node.kind === 'tool' && node.status === 'failed') ?? turnNodes.findLast((node) => node.kind === 'output'))
-          : turnNodes.findLast((node) => node.kind === 'output');
-        if (preferred) {
-          selected.push({
-            ...preferred,
-            kind: km.kind === 'failure' && preferred.kind === 'tool' ? 'tool' : 'output',
-            ...(km.kind === 'failure' ? { status: 'failed' as const } : {}),
-            text: km.text,
-          });
+        // Keep the verbatim assistant output anchor (and failed tool if failure) so jumping lands on the model reply.
+        const reply = turnNodes.findLast((node) => node.kind === 'output');
+        const failedTool = km.kind === 'failure'
+          ? turnNodes.find((node) => node.kind === 'tool' && node.status === 'failed')
+          : undefined;
+        if (failedTool) {
+          selected.push({ ...failedTool, text: km.text });
         }
+        if (reply) {
+          selected.push(failedTool ? reply : { ...reply, text: km.text });
+        }
+        continue;
+      }
+      if (outcomeTurns.has(n)) {
+        const reply = turnNodes.findLast((node) => node.kind === 'output');
+        if (reply) selected.push(reply);
         continue;
       }
       if (n === turnsInChapter[turnsInChapter.length - 1] && selected.length === 0) {
@@ -555,7 +619,7 @@ function selectChapterNodes(
         if (finalOut) selected.push(finalOut);
       }
     }
-    return selected.slice(-MAX_CHAPTER_NODES);
+    return keepWithinBudget(selected);
   }
 
   // Interactive chapters (1–8 turns): preserve full chronological 5-type precision nodes, deduplicating re-sent
@@ -601,8 +665,7 @@ function selectChapterNodes(
   const okTools = tools.filter((node) => node.status !== 'failed').reverse();
   for (const tool of [...failedTools, ...okTools].slice(0, extraBudget)) primary.add(tool.key);
 
-  const kept = cleaned.filter((node) => primary.has(node.key));
-  return kept.length <= MAX_CHAPTER_NODES ? kept : kept.slice(-MAX_CHAPTER_NODES);
+  return keepWithinBudget(cleaned.filter((node) => primary.has(node.key)));
 }
 
 const GOAL_CMD_RE = /^\s*\/goal(?:\s+([\s\S]*))?$/i;
@@ -657,17 +720,24 @@ export function readSessionTurnHeaders(db: DatabaseSync, sessionKey: string): Se
   }
 }
 
-/** Reads `context_turn_events` once to produce the 5-type roadmap `nodes`, optional `active_goal`, and cached `turn_headers`. */
+/** Reads `context_turn_events` once to produce roadmap `nodes`, high-signal `resources`, optional `active_goal`, and cached `turn_headers`. */
 export function extractSessionExtras(
   db: DatabaseSync,
   sessionKey: string,
   map: SessionMap,
-): { nodes: SessionRoadmapNode[]; active_goal: string | null; turn_headers: SessionTurnHeader[] } {
+): {
+  nodes: SessionRoadmapNode[];
+  resources: SessionResource[];
+  active_goal: string | null;
+  turn_headers: SessionTurnHeader[];
+} {
   const turn_headers = readSessionTurnHeaders(db, sessionKey);
   const byTurn = loadSessionItemsByTurn(db, sessionKey);
-  if (byTurn.size === 0) return { nodes: [], active_goal: null, turn_headers };
+  if (byTurn.size === 0) return { nodes: [], resources: [], active_goal: null, turn_headers };
 
+  const sessionCwd = loadSessionCwd(db, sessionKey);
   const active_goal = extractActiveGoalFromItems(byTurn, map.header?.goal.text ?? null);
+  const resources = extractSessionResources(map.session, map.chapters, byTurn, sessionCwd);
   const result: SessionRoadmapNode[] = [];
   for (const chapter of map.chapters) {
     result.push(...selectChapterNodes(map.session, chapter, byTurn));
@@ -686,5 +756,5 @@ export function extractSessionExtras(
     }
   }
 
-  return { nodes: result, active_goal, turn_headers };
+  return { nodes: result, resources, active_goal, turn_headers };
 }

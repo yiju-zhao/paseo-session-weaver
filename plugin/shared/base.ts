@@ -122,6 +122,21 @@ const roadmapNode = z.object({
   address: text,
   match_texts: texts,
 });
+const sessionResource = z.object({
+  key: text,
+  kind: z.enum(['artifact', 'file', 'pr', 'link']),
+  role: z.enum(['new', 'edited', 'cited', 'pr', 'issue', 'release', 'commit', 'link']),
+  title: text,
+  subtitle: text,
+  path: text.optional(),
+  url: text.optional(),
+  line_ref: text.optional(),
+  chapter: z.int().nullable(),
+  turn: z.int(),
+  address: text,
+  match_texts: texts,
+  mentions: count,
+});
 const turnHeader = z.object({ turn: z.int(), title: text });
 export const sessionMapWeavingState = z.enum([
   'ready',
@@ -152,6 +167,7 @@ export const baseSessionMap = read('session-map', z.union([z.strictObject({ sess
   header: z.object({ goal: sourced, state: sourced, next: sourced.nullable() }).nullable(),
   chapters: chapter.array(), as_of_turn: z.int(), turns: z.int(), turns_behind: z.int(),
   nodes: roadmapNode.array().default([]),
+  resources: sessionResource.array().default([]),
   active_goal: optionalText.default(null),
   turn_headers: turnHeader.array().default([]),
   projects: z.object({ id, title: text }).array(), agent: agent.nullable(),

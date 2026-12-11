@@ -177,10 +177,11 @@ test('Each run of Experiments says how far it is from the baseline, when both me
 test('The session map is read by the session address and refuses any other address.', async () => {
   const map = (await call('session-map', { session: address })).value;
   const expectedMap = getSessionMap(center.db, center.now, KEY);
-  const { nodes, active_goal, turn_headers } = extractSessionExtras(center.db, KEY, expectedMap);
+  const { nodes, resources, active_goal, turn_headers } = extractSessionExtras(center.db, KEY, expectedMap);
   expect(map).toEqual({
     ...expectedMap,
     nodes,
+    resources,
     active_goal,
     turn_headers,
     projects: [{ id: project, title: 'Importer' }],

@@ -1,6 +1,6 @@
 import type { PluginTheme } from '@getpaseo/plugin';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { Children, createContext, useContext, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
+import { Children, createContext, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 import { Modal, Platform, Pressable, ScrollView, Text, View, type TextStyle, type ViewStyle } from 'react-native';
 
 import { TEMPLATES, type TemplateId } from '../../../src/domain/modules/templates.ts';
@@ -8,7 +8,10 @@ import type { Priority } from '../../../src/shared/vocab.ts';
 
 import { recordRoute } from './address.ts';
 import { useBase } from './data.ts';
-import { layoutFor, type Layout } from './layout.ts';
+import {
+  computeFloatingThumb, layoutFor, scrollTopForThumbDelta, scrollTopForTrackPress,
+  type FloatingThumbGeometry, type Layout,
+} from './layout.ts';
 
 // Shared visual primitives and layout shell. Every standalone dashboard screen shares `Screen` + `HeaderBar`
 // so header height, alignment, padding, and Paseo-scaled typography stay completely uniform across navigation.
@@ -94,17 +97,260 @@ export function Txt({ children, size = 'body', tone = 'normal', isBold = false, 
   }, style]}>{children}</Text>;
 }
 
+const FLOATING_SCROLL_STYLE_ID = 'paseo-tm-floating-scroll-css';
+const FLOATING_SCROLL_HIDE_DELAY_MS = 900;
+
+type WebScrollHandle = ScrollView & {
+  getScrollableNode?: () => HTMLElement | null;
+  getInnerViewNode?: () => HTMLElement | null;
+};
+
+function ensureFloatingScrollCss(): void {
+  if (Platform.OS !== 'web' || typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById(FLOATING_SCROLL_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = FLOATING_SCROLL_STYLE_ID;
+  style.textContent = [
+    '[data-paseo-tm-scroll="1"] { scrollbar-width: none !important; -ms-overflow-style: none !important; }',
+    '[data-paseo-tm-scroll="1"]::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }',
+  ].join('\n');
+  document.head.appendChild(style);
+}
+
+/**
+ * ScrollView with a zero-gutter floating overlay scrollbar on web so appearing/disappearing scrollbars never
+ * squeeze or reflow text, while remaining a standard native ScrollView on iOS/Android.
+ */
+export function FloatingScrollView({
+  scrollRef,
+  contentContainerStyle,
+  children,
+}: {
+  scrollRef: RefObject<ScrollView | null>;
+  contentContainerStyle?: ViewStyle;
+  children: ReactNode;
+}): ReactElement {
+  const { colors } = useBase().theme;
+  const trackRef = useRef<View>(null);
+  const thumbRef = useRef<View>(null);
+  const geometryRef = useRef<FloatingThumbGeometry | null>(null);
+  const [hasOverflow, setHasOverflow] = useState(false);
+  const [isScrolling, setScrolling] = useState(false);
+  const [isHovered, setHovered] = useState(false);
+  const [isDragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    ensureFloatingScrollCss();
+
+    const handle = scrollRef.current as unknown as WebScrollHandle | null;
+    const scrollEl = handle?.getScrollableNode?.() ?? null;
+    const innerEl = handle?.getInnerViewNode?.() ?? null;
+    const trackEl = trackRef.current as unknown as HTMLElement | null;
+    const thumbEl = thumbRef.current as unknown as HTMLElement | null;
+    if (!scrollEl || !trackEl || !thumbEl) return;
+
+    scrollEl.setAttribute('data-paseo-tm-scroll', '1');
+
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    let rafId: number | null = null;
+    let dragState: { startY: number; startScrollTop: number } | null = null;
+
+    const applyThumb = (): void => {
+      const geom = computeFloatingThumb(scrollEl.clientHeight, scrollEl.scrollHeight, scrollEl.scrollTop);
+      geometryRef.current = geom;
+      if (geom) {
+        thumbEl.style.height = `${geom.height}px`;
+        thumbEl.style.transform = `translateY(${geom.top}px)`;
+      } else {
+        thumbEl.style.height = '0px';
+        thumbEl.style.transform = 'translateY(0px)';
+      }
+      const nextOverflow = geom !== null;
+      setHasOverflow((prev) => (prev === nextOverflow ? prev : nextOverflow));
+    };
+
+    const scheduleSync = (): void => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        applyThumb();
+      });
+    };
+
+    const bumpScrollActivity = (): void => {
+      if (!geometryRef.current) return;
+      setScrolling(true);
+      if (hideTimer !== null) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        setScrolling(false);
+      }, FLOATING_SCROLL_HIDE_DELAY_MS);
+    };
+
+    const onScroll = (): void => {
+      applyThumb();
+      bumpScrollActivity();
+    };
+
+    const onPointerEnter = (): void => {
+      applyThumb();
+      setHovered(true);
+    };
+    const onPointerLeave = (): void => {
+      setHovered(false);
+    };
+
+    const onPointerMove = (e: PointerEvent): void => {
+      if (!dragState) return;
+      const geom = geometryRef.current;
+      if (!geom) return;
+      scrollEl.scrollTop = scrollTopForThumbDelta(
+        dragState.startScrollTop,
+        e.clientY - dragState.startY,
+        geom.maxScroll,
+        geom.maxThumbTop,
+      );
+      applyThumb();
+    };
+
+    const endDrag = (): void => {
+      if (!dragState) return;
+      dragState = null;
+      setDragging(false);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+    };
+
+    const onPointerDown = (e: PointerEvent): void => {
+      if (e.button !== 0) return;
+      applyThumb();
+      const geom = geometryRef.current;
+      if (!geom) return;
+      e.preventDefault();
+      const rect = trackEl.getBoundingClientRect();
+      const trackY = e.clientY - rect.top;
+      const hitThumb = trackY >= geom.top && trackY <= geom.top + geom.height;
+      if (!hitThumb) {
+        scrollEl.scrollTop = scrollTopForTrackPress(trackY, geom);
+        applyThumb();
+      }
+      dragState = { startY: e.clientY, startScrollTop: scrollEl.scrollTop };
+      setDragging(true);
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+    };
+
+    const onTrackWheel = (e: WheelEvent): void => {
+      if (!geometryRef.current) return;
+      if (e.deltaY !== 0) {
+        scrollEl.scrollTop += e.deltaY;
+        e.preventDefault();
+      }
+    };
+
+    applyThumb();
+    scrollEl.addEventListener('scroll', onScroll, { passive: true });
+    trackEl.addEventListener('pointerenter', onPointerEnter);
+    trackEl.addEventListener('pointerleave', onPointerLeave);
+    trackEl.addEventListener('pointerdown', onPointerDown);
+    trackEl.addEventListener('wheel', onTrackWheel, { passive: false });
+
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
+    observer?.observe(scrollEl);
+    if (innerEl) observer?.observe(innerEl);
+
+    return () => {
+      endDrag();
+      if (hideTimer !== null) clearTimeout(hideTimer);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      scrollEl.removeEventListener('scroll', onScroll);
+      trackEl.removeEventListener('pointerenter', onPointerEnter);
+      trackEl.removeEventListener('pointerleave', onPointerLeave);
+      trackEl.removeEventListener('pointerdown', onPointerDown);
+      trackEl.removeEventListener('wheel', onTrackWheel);
+      observer?.disconnect();
+    };
+  }, [scrollRef]);
+
+  if (Platform.OS !== 'web') {
+    return (
+      <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={contentContainerStyle}>
+        {children}
+      </ScrollView>
+    );
+  }
+
+  const visible = hasOverflow && (isScrolling || isHovered || isDragging);
+  const expanded = isHovered || isDragging;
+  const thumbOpacity = !visible ? 0 : isDragging ? 0.78 : isHovered ? 0.56 : 0.36;
+
+  return (
+    <View style={{ flex: 1, minWidth: 0, minHeight: 0, position: 'relative' }}>
+      <ScrollView
+        ref={scrollRef}
+        showsVerticalScrollIndicator={false}
+        style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+        contentContainerStyle={contentContainerStyle}
+      >
+        {children}
+      </ScrollView>
+      <View
+        ref={trackRef}
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          width: 11,
+          zIndex: 20,
+          pointerEvents: hasOverflow ? 'auto' : 'none',
+          ...({ cursor: isDragging ? 'grabbing' : 'default', userSelect: 'none' } as object),
+        }}
+      >
+        <View
+          ref={thumbRef}
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: expanded ? 2 : 3,
+            width: expanded ? 6 : 4,
+            borderRadius: expanded ? 3 : 2,
+            backgroundColor: colors.foregroundMuted,
+            opacity: thumbOpacity,
+            pointerEvents: 'none',
+            ...({
+              transition: isDragging
+                ? 'width 120ms ease, right 120ms ease, opacity 120ms ease'
+                : 'opacity 220ms ease, width 140ms ease, right 140ms ease',
+              willChange: 'transform, opacity',
+            } as object),
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
 /**
  * The unified frame for every standalone dashboard screen: a consistent full-width header bar on top and a
  * left-aligned scrolling body under it. Measures itself and provides `useLayout`, `useScreenWidth`, and `ScrollTarget`.
  */
-export function Screen({ bar, children }: { bar: ReactNode; children: ReactNode }): ReactElement {
+export function Screen({ bar, scrollResetKey, children }: { bar: ReactNode; scrollResetKey?: string | number; children: ReactNode }): ReactElement {
   const { theme: { colors }, layout: host } = useBase();
   const [width, setWidth] = useState<number>();
   const scroll = useRef<ScrollView>(null);
   const content = useRef<View>(null);
   const layout = width === undefined ? undefined : layoutFor(width, host.compact);
   const isNarrow = layout !== 'desktop';
+
+  useEffect(() => {
+    if (scrollResetKey === undefined) return;
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [scrollResetKey]);
+
   return <View
     onLayout={(event) => {
       const next = Math.round(event.nativeEvent.layout.width);
@@ -118,9 +364,9 @@ export function Screen({ bar, children }: { bar: ReactNode; children: ReactNode 
         minHeight: isNarrow ? 48 : 56, paddingVertical: isNarrow ? 9 : 10, paddingHorizontal: isNarrow ? 14 : 24,
         backgroundColor: colors.surface1, borderBottomWidth: 1, borderColor: colors.border,
       }}>{bar}</View>
-      <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ paddingTop: isNarrow ? 14 : 20, paddingHorizontal: isNarrow ? 14 : 24, paddingBottom: isNarrow ? 24 : 36 }}>
+      <FloatingScrollView scrollRef={scroll} contentContainerStyle={{ paddingTop: isNarrow ? 14 : 20, paddingHorizontal: isNarrow ? 14 : 24, paddingBottom: isNarrow ? 24 : 36 }}>
         <View ref={content} collapsable={false}>{children}</View>
-      </ScrollView>
+      </FloatingScrollView>
     </ScrollTargets.Provider></WidthContext.Provider></LayoutContext.Provider>}
   </View>;
 }
@@ -130,10 +376,11 @@ export function Screen({ bar, children }: { bar: ReactNode; children: ReactNode 
  * (or scrolls with the body on a phone when `scrollTopOnPhone` is set), the body scrolls, and `ScrollTarget`
  * scrolls into view once laid out. Standalone dashboard screens use `Screen` + `HeaderBar` instead.
  */
-export function Frame({ top, subheader, scrollTopOnPhone = false, children }: {
+export function Frame({ top, subheader, scrollTopOnPhone = false, scrollResetKey, children }: {
   top: ReactNode;
   subheader?: ReactNode;
   scrollTopOnPhone?: boolean;
+  scrollResetKey?: string | number;
   children: ReactNode;
 }): ReactElement {
   const { theme: { colors }, layout: host } = useBase();
@@ -143,6 +390,12 @@ export function Frame({ top, subheader, scrollTopOnPhone = false, children }: {
   const layout = width === undefined ? undefined : layoutFor(width, host.compact);
   const column = { width: '100%', maxWidth: FRAME_COLUMN_WIDTH, alignSelf: 'center', paddingHorizontal: layout === 'desktop' ? 16 : 12 } as const;
   const isScrollingTop = scrollTopOnPhone && layout === 'phone';
+
+  useEffect(() => {
+    if (scrollResetKey === undefined) return;
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [scrollResetKey]);
+
   const header = <View style={{ backgroundColor: colors.surface1, borderBottomWidth: 1, borderColor: colors.border }}><View style={column}>{top}</View></View>;
   const pinnedSubheader = subheader ? <View style={{ backgroundColor: colors.surface0, borderBottomWidth: 1, borderColor: colors.border }}><View style={column}>{subheader}</View></View> : null;
   return <View onLayout={(event) => {
@@ -152,13 +405,13 @@ export function Frame({ top, subheader, scrollTopOnPhone = false, children }: {
     {layout && width !== undefined && <LayoutContext.Provider value={layout}><WidthContext.Provider value={width}><ScrollTargets.Provider value={{ scroll, content }}>
       {!isScrollingTop && header}
       {!isScrollingTop && pinnedSubheader}
-      <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ paddingTop: isScrollingTop ? 0 : 8, paddingBottom: 20 }}>
+      <FloatingScrollView scrollRef={scroll} contentContainerStyle={{ paddingTop: isScrollingTop ? 0 : 8, paddingBottom: 20 }}>
         <View ref={content} collapsable={false}>
           {isScrollingTop && header}
           {isScrollingTop && pinnedSubheader}
           <View style={column}>{children}</View>
         </View>
-      </ScrollView>
+      </FloatingScrollView>
     </ScrollTargets.Provider></WidthContext.Provider></LayoutContext.Provider>}
   </View>;
 }

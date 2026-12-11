@@ -132,7 +132,8 @@ function cleanMarkdownLine(line: string): string[] {
     .replace(/^>+\s*/, '')
     .replace(/^(?:[-*+]|\d+[.)])\s+/, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[`*_~]+/g, '')
+    .replace(/[`*~]+/g, '')
+    .replace(/(^|[\s([{"'])_+|_+(?=$|[\s.,;:!?)\]}"'])/g, '$1')
     .replace(/<\/?[a-zA-Z][\w-]*[^>]*>/g, ' ');
 
   const withoutUrls = stripped.split(/https?:\/\/\S+/g).map(normalizeForMatch).filter((part) => part.length > 0);
@@ -192,7 +193,11 @@ export function buildDirectAnchors(
  * across chat renderers. Order: strong user -> strong assistant -> strong callback -> weak user -> weak assistant
  * -> tool inputs -> optional summary fallback.
  */
-export function buildTurnAnchors(items: readonly TurnRecordItem[], fallbackSummary?: string): TurnAnchor[] {
+export function buildTurnAnchors(
+  items: readonly TurnRecordItem[],
+  fallbackSummary?: string,
+  options: { prefer?: 'user' | 'assistant' } = {},
+): TurnAnchor[] {
   const strongUser: TurnAnchor[] = [];
   const strongAssistant: TurnAnchor[] = [];
   const strongCallback: TurnAnchor[] = [];
@@ -252,6 +257,9 @@ export function buildTurnAnchors(items: readonly TurnRecordItem[], fallbackSumma
     }
   }
 
+  if (options.prefer === 'assistant') {
+    return [...strongAssistant, ...strongUser, ...strongCallback, ...weakAssistant, ...weakUser, ...toolAnchors, ...summaryAnchors];
+  }
   return [...strongUser, ...strongAssistant, ...strongCallback, ...weakUser, ...weakAssistant, ...toolAnchors, ...summaryAnchors];
 }
 
@@ -1499,8 +1507,13 @@ export function useChatJump(
     void (async () => {
       const turnRatio = Math.max(0, Math.min(1, turn / Math.max(1, map?.turns ?? turn)));
 
-      // Fast path: server-extracted item needles jump directly with zero extra RPC.
-      let anchors = buildDirectAnchors(matchTexts ?? [], anchorSourceFor(kind), fallbackSummary);
+      // Fast path: server-extracted verbatim item needles jump directly with zero extra RPC.
+      // When no verbatim needles were supplied, fetch the saved turn record so we match real message text
+      // (preferring the model's answer for key moments and chapter outcomes).
+      const directNeedles = (matchTexts ?? []).filter((text) => text.trim() !== '');
+      let anchors = directNeedles.length > 0
+        ? buildDirectAnchors(directNeedles, anchorSourceFor(kind), fallbackSummary)
+        : [];
       if (anchors.length === 0) {
         let fetched: Awaited<ReturnType<typeof readRecord>>;
         try {
@@ -1522,7 +1535,10 @@ export function useChatJump(
         if (record?.kind === 'item') {
           anchors = buildDirectAnchors([record.text], anchorSourceFor(kind), fallbackSummary);
         } else if (record?.kind === 'turn') {
-          anchors = buildTurnAnchors(record.items, fallbackSummary);
+          const prefer = kind === 'output' || kind === 'summary' ? 'assistant' : 'user';
+          anchors = buildTurnAnchors(record.items, fallbackSummary, { prefer });
+        } else if (fallbackSummary) {
+          anchors = buildDirectAnchors([], anchorSourceFor(kind), fallbackSummary);
         }
       }
 

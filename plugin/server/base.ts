@@ -275,7 +275,7 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
     }
     const key = mergeTarget(db, observed);
     const map = getSessionMap(db, now, key);
-    const { nodes, active_goal, turn_headers } = extractSessionExtras(db, key, map);
+    const { nodes, resources, active_goal, turn_headers } = extractSessionExtras(db, key, map);
     options.onSessionMapViewed?.(key);
     const weaving = options.schedulerActivity
       ? sessionMapWeavingStatus(db, key, map, options.schedulerActivity())
@@ -283,6 +283,7 @@ export function registerBase(server: Pick<PluginServerContext, 'handle'>, option
     return {
       ...map,
       nodes,
+      resources,
       active_goal,
       turn_headers,
       projects: sessionLinks(db).get(key) ?? [],

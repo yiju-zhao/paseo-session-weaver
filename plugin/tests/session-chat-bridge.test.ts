@@ -127,7 +127,7 @@ type SessionChatBridgeExports = {
   normalizeForMatch(raw: string): string;
   compactForMatch(normalized: string): string;
   buildDirectAnchors(matchTexts: readonly string[], source?: TurnAnchor['source'], fallbackText?: string): TurnAnchor[];
-  buildTurnAnchors(items: readonly TurnRecordItem[], fallbackSummary?: string): TurnAnchor[];
+  buildTurnAnchors(items: readonly TurnRecordItem[], fallbackSummary?: string, options?: { prefer?: 'user' | 'assistant' }): TurnAnchor[];
   createWorkspaceAgentTracker(): WorkspaceAgentTracker;
   followAgents(
     client: Pick<PluginClientContext, 'paseo' | 'addComposerPill'>,
@@ -1174,6 +1174,22 @@ describe('anchor builders & matching edge cases', () => {
     expect(bounded.some((a) => a.compact === 'ls')).toBe(false);
     expect(bounded.some((a) => a.source === 'tool' && a.normalized.includes('npm test -- replay'))).toBe(true);
     expect(bounded[bounded.length - 1]?.source).toBe('summary');
+  });
+
+  test('buildTurnAnchors respects prefer: assistant so key-moment fallback jumps land on the model answer first', () => {
+    const items: TurnRecordItem[] = [
+      { kind: 'user', text: 'Should we switch the storage engine to SQLite WAL mode or stay on JSON files?' },
+      { kind: 'assistant', text: 'Switching to SQLite WAL mode eliminates lock contention across parallel readers.' },
+    ];
+
+    const userFirst = buildTurnAnchors(items, 'Adopted SQLite WAL mode');
+    expect(userFirst[0]?.source).toBe('user');
+
+    const assistantFirst = buildTurnAnchors(items, 'Adopted SQLite WAL mode', { prefer: 'assistant' });
+    expect(assistantFirst[0]?.source).toBe('assistant');
+    expect(assistantFirst[0]?.strong).toBe(true);
+    expect(assistantFirst[0]?.normalized).toContain('switching to sqlite wal mode');
+    expect(assistantFirst.some((a) => a.source === 'user')).toBe(true);
   });
 
   test('createWebChatDomAdapter supports injected ChatDomEnv regardless of Platform.OS', () => {

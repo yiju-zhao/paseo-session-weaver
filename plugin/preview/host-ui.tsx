@@ -109,7 +109,7 @@ export function SidebarRow({ label, icon, onPress, active, trailing }: { label?:
   </Pressable>;
 }
 
-export function Modal({ title, open, onOpenChange, children }: { title: string; open: boolean; onOpenChange(open: boolean): void; children: ReactNode }): ReactElement {
+export function Modal({ title, open, onOpenChange, children }: { title: string; icon?: ReactNode; open: boolean; onOpenChange(open: boolean): void; children: ReactNode }): ReactElement {
   return <NativeModal transparent visible={open} onRequestClose={() => onOpenChange(false)}>
     <Pressable onPress={() => onOpenChange(false)} style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#0008' }}>
       <View style={{ width: 480, maxWidth: '90%', maxHeight: '80%', borderRadius: 10, backgroundColor: '#1a1a1e' }}>
@@ -119,6 +119,16 @@ export function Modal({ title, open, onOpenChange, children }: { title: string; 
     </Pressable>
   </NativeModal>;
 }
-Modal.Content = function Content({ children }: { children: ReactNode }): ReactElement {
+Modal.Content = function Content({ children }: { children: ReactNode; scrollable?: boolean; style?: unknown }): ReactElement {
   return <View style={{ padding: 24, gap: 16 }}>{children}</View>;
 };
+
+export async function copyText(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+  }
+}
+
+export function useToast(): { show(message: string, options?: unknown): void; error(message: string): void } {
+  return { show() {}, error() {} };
+}

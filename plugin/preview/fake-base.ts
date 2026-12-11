@@ -417,8 +417,52 @@ export function createFakeBase(clock: Date): FakeBase {
     [baseSessionMap.name]: (input: { session: string } | { agentId: string; serverId: string }) => {
       const session = sessions.find((each) => ('session' in input ? 's:' + each.short === input.session : 'agent-' + each.short === input.agentId && input.serverId === PREVIEW_HOST));
       if (!session) return value(null);
+      const map = sessionMapOf(session);
+      const addr = `s:${session.short}`;
       return value({
-        ...sessionMapOf(session), projects: session.project === null ? [] : [{ id: session.project, title: find(session.project)!.title }],
+        ...map,
+        resources: map.chapters.length > 0 ? [
+          {
+            key: 'file:/workspace/docs/replay-spec.md',
+            kind: 'artifact' as const,
+            role: 'new' as const,
+            title: 'replay-spec.md',
+            subtitle: 'docs/replay-spec.md',
+            path: '/workspace/docs/replay-spec.md',
+            chapter: 1,
+            turn: 4,
+            address: `${addr}#4.1`,
+            match_texts: ['replay-spec.md'],
+            mentions: 2,
+          },
+          {
+            key: 'file:/workspace/src/sync/replay.ts',
+            kind: 'file' as const,
+            role: 'edited' as const,
+            title: 'replay.ts',
+            subtitle: 'src/sync/replay.ts',
+            path: '/workspace/src/sync/replay.ts',
+            chapter: Math.min(2, map.chapters.length),
+            turn: 12,
+            address: `${addr}#12.2`,
+            match_texts: ['replay.ts'],
+            mentions: 4,
+          },
+          {
+            key: 'url:https://github.com/tidewater/sync/pull/142',
+            kind: 'pr' as const,
+            role: 'pr' as const,
+            title: 'tidewater/sync#142',
+            subtitle: 'PR · tidewater/sync',
+            url: 'https://github.com/tidewater/sync/pull/142',
+            chapter: map.chapters.length,
+            turn: map.turns,
+            address: `${addr}#${map.turns}.1`,
+            match_texts: ['tidewater/sync#142'],
+            mentions: 1,
+          },
+        ] : [],
+        projects: session.project === null ? [] : [{ id: session.project, title: find(session.project)!.title }],
         agent: sessionList(session.project).find((row) => row.address === 's:' + session.short)!.agent,
       });
     },

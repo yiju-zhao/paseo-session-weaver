@@ -1,13 +1,22 @@
 import { expect, test } from 'vitest';
 
 import { collectHostCounts, hostColor, matchesHostFilter, toggleHostSelection } from '../client/base/host-model.ts';
+import {
+  computeFloatingThumb, FLOATING_SCROLL_INSET, FLOATING_SCROLL_MIN_THUMB, scrollTopForThumbDelta,
+  scrollTopForTrackPress,
+} from '../client/base/layout.ts';
 import { addressLabel, citedRange, sessionOf } from '../client/base/record-model.ts';
 import {
-  advanceRegroup, advanceReweave, CHAPTER_TAG_PALETTE, chaptersSignature, chapterTopicOf, collectChapterTopics,
-  filterChaptersByTopic, groupByTurn, IDLE_REGROUP_STATE, IDLE_REWEAVE_STATE, liveRoadmapChildren, normalizeTopicKey,
-  railDotOpacity, railTitleOpacity, REGROUP_RECOMMEND_CHAPTERS, REGROUP_UI_MIN_CHAPTERS, REWEAVE_TIMEOUT_MS,
-  reweaveNoteOf, roadmapChildren, shortTurnSpan, shouldHighlightRegroup, shouldShowRegroupButton, stamp, startRegroup,
-  startReweave, summarizeSessionMapWeaving, timeSpan, turnOf, turnSpan, type MapChapter, type SessionNode,
+  advanceRegroup, advanceReweave, buildKeyTimeline, buildThreadMinimap, buildTopicTree, CHAPTER_TAG_PALETTE,
+  chapterKeyMoments, chapterOutcomeAnchor, chaptersSignature, chapterTopicOf, collectChapterTopics,
+  collectMomentCounts, collectResourceCounts, collectSessionAttention, defaultOpenKeyChapters,
+  defaultOpenTopicBranches, filterChaptersByTopic, filterKeyTimelineBySearch, filterResourcesByKind,
+  filterResourcesBySearch, filterResourcesByTopic, formatMapMetricsSummary, groupByTurn, IDLE_REGROUP_STATE,
+  IDLE_REWEAVE_STATE, liveRoadmapChildren, localFileLinkTarget, normalizeSearchQuery, normalizeTopicKey,
+  REGROUP_RECOMMEND_CHAPTERS, REGROUP_UI_MIN_CHAPTERS, resolveOutlineViewMode, REWEAVE_TIMEOUT_MS, reweaveNoteOf,
+  roadmapChildren, shortTurnSpan, shouldHighlightRegroup, shouldShowRegroupButton, stamp, startRegroup, startReweave,
+  summarizeSessionMapWeaving, timeSpan, turnOf, turnSpan, UNTAGGED_TOPIC_KEY, UNTAGGED_TOPIC_LABEL,
+  type MapChapter, type SessionNode, type SessionResource,
 } from '../client/base/session-map-model.ts';
 import { createFakeBase } from '../preview/fake-base.ts';
 import { baseMapQueue, baseSessionMap } from '../shared/base.ts';
@@ -144,7 +153,7 @@ test('the long preview session produces a clean 2-level roadmap with direct item
   expect(allChildren.every((child) => child.address.startsWith('s:') && child.address.includes('#') && Number.isFinite(child.turn))).toBe(true);
 });
 
-test('groupByTurn prefers LLM turn headers with prompt fallback and railDotOpacity fades smoothly', () => {
+test('groupByTurn prefers LLM turn headers with user prompt fallback', () => {
   const children = [
     { key: 'n:8.1', kind: 'user' as const, text: 'Optimize map and settings', turn: 8, address: 's:ab12#8.1', matchTexts: [] },
     { key: 'n:8.11', kind: 'subagent' as const, text: 'Subagents (2) · Map, Settings', turn: 8, address: 's:ab12#8.11', matchTexts: [] },
@@ -159,14 +168,6 @@ test('groupByTurn prefers LLM turn headers with prompt fallback and railDotOpaci
 
   const fallbackGroups = groupByTurn(children);
   expect(fallbackGroups[0]?.title).toBe('Optimize map and settings');
-
-  expect([0, 1, 2, 3, 4].map((i) => railDotOpacity(i, 5))).toEqual([0.2, 0.41, 0.61, 0.82, 1]);
-  expect(railDotOpacity(0, 1)).toBe(1);
-  expect([railDotOpacity(0, 2), railDotOpacity(1, 2)]).toEqual([0.72, 1]);
-
-  expect([0, 1, 2, 3, 4].map((i) => railTitleOpacity(i, 5))).toEqual([0.38, 0.55, 0.71, 0.88, 1]);
-  expect(railTitleOpacity(0, 1)).toBe(1);
-  expect([railTitleOpacity(0, 2), railTitleOpacity(1, 2)]).toEqual([0.78, 1]);
 });
 
 test('groupByTurn ignores blank turn headers and falls back through user, output, then first item', () => {
@@ -389,4 +390,347 @@ test('pure regroup state machine tracks thresholds, compression completion, fail
   const fake = createFakeBase(CLOCK);
   const res = boardSessionMaps.output.parse(await fake.invoke(boardSessionMaps.name, { action: 'regroup', session: 's:daa66d13' }));
   expect(res.changed).toBe(1);
+});
+
+test('signal-first Key moments model anchors moments to model replies, folds routine chapters, and picks smart defaults', () => {
+  const ch1 = {
+    ...sampleChapter(1, 'Initial architecture', [
+      { kind: 'decision', text: 'Use single-host SQLite pull as source of truth', turn: 's:ab12#3' },
+      { kind: 'failure', text: 'TLS cert mismatch on self-signed host', turn: 's:ab12#4' },
+      { kind: 'result', text: '   ', turn: 's:ab12#5' },
+    ]),
+    outcome: { text: 'Architecture locked with TLS pinning', sources: ['s:ab12#5'] },
+  };
+  const ch2 = { ...sampleChapter(2, 'Lint & format cleanup', []), outcome: { text: 'Formatted 4 files', sources: ['s:ab12#10'] } };
+  const ch3 = { ...sampleChapter(3, 'Bump patch version', []), outcome: { text: 'Bumped package.json', sources: ['s:ab12#15'] } };
+  const ch4 = {
+    ...sampleChapter(4, 'Pivot to streaming diff', [
+      { kind: 'pivot', text: 'Switched from full snapshot to incremental diff', turn: 's:ab12#18' },
+      { kind: 'result', text: 'Reduced sync payload by 84%', turn: 's:ab12#20' },
+    ]),
+    outcome: { text: 'Incremental diff shipped', sources: ['s:ab12#20'] },
+  };
+  const ch5Open = { ...sampleChapter(5, 'Live verification', []), closed: false, outcome: { text: 'Checking live daemon', sources: ['s:ab12#25'] } };
+
+  const ch1Children = [
+    { key: 'n:3.1', kind: 'user' as const, text: 'Which sync mode?', turn: 3, address: 's:ab12#3.1', matchTexts: ['Which sync mode?'] },
+    { key: 'n:3.2', kind: 'output' as const, text: 'Single-host pull keeps daemon authoritative', turn: 3, address: 's:ab12#3.2', matchTexts: ['Single-host pull keeps daemon authoritative'] },
+    { key: 'n:4.1', kind: 'tool' as const, status: 'failed' as const, text: 'Failed: tls handshake', turn: 4, address: 's:ab12#4.1', matchTexts: ['ERR_TLS_CERT_ALTNAME_INVALID'] },
+    { key: 'n:4.2', kind: 'output' as const, text: 'Root cause is missing SAN on self-signed cert', turn: 4, address: 's:ab12#4.2', matchTexts: ['Root cause is missing SAN on self-signed cert'] },
+    { key: 'n:5.2', kind: 'output' as const, text: 'Pinned cert fingerprint and verified handshake', turn: 5, address: 's:ab12#5.2', matchTexts: ['Pinned cert fingerprint and verified handshake'] },
+  ];
+
+  // Key moments anchor to the model's reply (merging failed tool needle on failure) and skip blank items.
+  const moments = chapterKeyMoments(ch1, ch1Children);
+  expect(moments).toEqual([
+    {
+      key: 'km/1/0',
+      kind: 'decision',
+      text: 'Use single-host SQLite pull as source of truth',
+      turn: 3,
+      address: 's:ab12#3.2',
+      matchTexts: ['Single-host pull keeps daemon authoritative'],
+    },
+    {
+      key: 'km/1/1',
+      kind: 'failure',
+      text: 'TLS cert mismatch on self-signed host',
+      turn: 4,
+      address: 's:ab12#4.2',
+      matchTexts: ['Root cause is missing SAN on self-signed cert', 'ERR_TLS_CERT_ALTNAME_INVALID'],
+    },
+  ]);
+
+  expect(chapterOutcomeAnchor(ch1, ch1Children)).toEqual({
+    turn: 5,
+    address: 's:ab12#5.2',
+    matchTexts: ['Pinned cert fingerprint and verified handshake'],
+  });
+  expect(chapterOutcomeAnchor(ch2, [])).toEqual({
+    turn: 10,
+    address: 's:ab12#10',
+    matchTexts: [],
+  });
+
+  const counts = collectMomentCounts([ch1, ch2, ch3, ch4, ch5Open]);
+  expect(counts).toEqual({ total: 4, decision: 1, result: 1, pivot: 1, failure: 1 });
+
+  // Unfiltered Key timeline folds consecutive closed zero-moment chapters (ch2 + ch3) into one routine group,
+  // while keeping non-zero chapters (ch1, ch4) and open tail chapters (ch5Open) visible.
+  const groups = [
+    { chapter: ch1, children: ch1Children },
+    { chapter: ch2, children: [] },
+    { chapter: ch3, children: [] },
+    { chapter: ch4, children: [] },
+    { chapter: ch5Open, children: [] },
+  ];
+  const timeline = buildKeyTimeline(groups, null);
+  expect(timeline.map((e) => (e.kind === 'routine_group' ? `routine:${e.groups.length}:${e.firstTurn}-${e.lastTurn}` : `chapter:${e.group.chapter.position}:${e.moments.length}`))).toEqual([
+    'chapter:1:2',
+    'routine:2:s:ab12#6-s:ab12#15',
+    'chapter:4:2',
+    'chapter:5:0',
+  ]);
+
+  // Kind filter surfaces ONLY matching chapters (no routine groups).
+  const onlyPivots = buildKeyTimeline(groups, 'pivot');
+  expect(onlyPivots).toHaveLength(1);
+  expect(onlyPivots[0]?.kind === 'chapter' && onlyPivots[0].group.chapter.position).toBe(4);
+  expect(onlyPivots[0]?.kind === 'chapter' && onlyPivots[0].moments.map((m) => m.kind)).toEqual(['pivot']);
+
+  // Fallback: when a session has zero key moments anywhere, keep all chapters visible rather than collapsing everything.
+  const zeroOnly = buildKeyTimeline([{ chapter: ch2, children: [] }, { chapter: ch3, children: [] }], null);
+  expect(zeroOnly.every((e) => e.kind === 'chapter')).toBe(true);
+  expect(zeroOnly).toHaveLength(2);
+
+  // Default expansion: compact (<=12 moments) expands every chapter with moments + tail;
+  // long (>12 moments) expands only the latest 2 chapters with moments + tail; active filter expands all matches.
+  expect([...defaultOpenKeyChapters(timeline, counts.total, false)]).toEqual(['chapter/1', 'chapter/4', 'chapter/5']);
+
+  const manyChapters = Array.from({ length: 6 }, (_, i) => ({
+    chapter: {
+      ...sampleChapter(i + 1, `Phase ${i + 1}`, [
+        { kind: 'decision', text: `Decision ${i + 1}a`, turn: `s:ab12#${i * 5 + 1}` },
+        { kind: 'result', text: `Result ${i + 1}b`, turn: `s:ab12#${i * 5 + 2}` },
+        { kind: 'pivot', text: `Pivot ${i + 1}c`, turn: `s:ab12#${i * 5 + 3}` },
+      ]),
+      outcome: { text: `Done ${i + 1}`, sources: [`s:ab12#${i * 5 + 3}`] },
+    },
+    children: [],
+  }));
+  const longTimeline = buildKeyTimeline(manyChapters, null);
+  expect([...defaultOpenKeyChapters(longTimeline, 18, false)]).toEqual(['chapter/5', 'chapter/6']);
+  expect([...defaultOpenKeyChapters(longTimeline, 18, true)]).toEqual([
+    'chapter/1', 'chapter/2', 'chapter/3', 'chapter/4', 'chapter/5', 'chapter/6',
+  ]);
+});
+
+test('resource summary helpers, attention spotlight, and Paseo native file link target encoding work cleanly', () => {
+  const resources: SessionResource[] = [
+    { key: 'file:/repo/docs/spec.md', kind: 'artifact', role: 'new', title: 'spec.md', subtitle: 'docs/spec.md', path: '/repo/docs/spec.md', chapter: 1, turn: 4, address: 's:ab12#4.1', match_texts: ['spec.md'], mentions: 2 },
+    { key: 'file:/repo/src/app.ts', kind: 'file', role: 'edited', title: 'app.ts', subtitle: 'src/app.ts', path: '/repo/src/app.ts', chapter: 2, turn: 8, address: 's:ab12#8.2', match_texts: ['app.ts'], mentions: 3 },
+    { key: 'url:https://github.com/org/repo/pull/7', kind: 'pr', role: 'pr', title: 'org/repo#7', subtitle: 'PR · org/repo', url: 'https://github.com/org/repo/pull/7', chapter: 3, turn: 10, address: 's:ab12#10.1', match_texts: ['org/repo#7'], mentions: 1 },
+    { key: 'url:https://paseo.sh/docs', kind: 'link', role: 'link', title: 'Paseo Docs', subtitle: 'paseo.sh', url: 'https://paseo.sh/docs', chapter: 3, turn: 11, address: 's:ab12#11.1', match_texts: ['Paseo Docs'], mentions: 1 },
+  ];
+
+  const resCounts = collectResourceCounts(resources);
+  expect(resCounts).toEqual({ total: 4, artifact: 1, file: 1, pr: 1, link: 1 });
+  expect(filterResourcesByKind(resources, null)).toBe(resources);
+  expect(filterResourcesByKind(resources, 'pr').map((r) => r.title)).toEqual(['org/repo#7']);
+  expect(formatMapMetricsSummary({ moments: 5, resources: resCounts, turns: 12 })).toBe(
+    '5 key moments · 1 artifact · 1 file · 1 PR · 1 link · 12 turns',
+  );
+
+  // Attention spotlight stays empty on settled sessions and surfaces active `/goal` + waiting/failed items when live.
+  expect(collectSessionAttention({ bucket: 'done', bucket_reason: null, active_goal: null, header: null, nodes: [], chapters: [] })).toEqual([]);
+  const attention = collectSessionAttention({
+    bucket: 'needs_input',
+    bucket_reason: 'Awaiting plan choice',
+    active_goal: 'Ship Resources tab',
+    header: null,
+    nodes: [{ key: 'n:5.1', chapter: 1, kind: 'question', text: 'Approve layout A?', turn: 5, address: 's:ab12#5.1', match_texts: ['Approve layout A?'] }],
+    chapters: [],
+  });
+  expect(attention).toMatchObject([
+    { kind: 'goal', badge: '/goal', text: 'Ship Resources tab' },
+    { kind: 'needs_input', badge: 'Waiting', text: 'Approve layout A?', turn: 5 },
+  ]);
+
+  // Native Paseo Markdown link target resolves relative paths and encodes spaces/parens while preserving Windows drive colons.
+  expect(localFileLinkTarget('src/map.ts', '/Users/eason/repo/')).toBe('/Users/eason/repo/src/map.ts');
+  expect(localFileLinkTarget('/Users/eason/my docs/spec (v2).md')).toBe('/Users/eason/my%20docs/spec%20%28v2%29.md');
+  expect(localFileLinkTarget('C:\\Users\\demo\\plan.md')).toBe('C:/Users/demo/plan.md');
+
+  // Inline search across Resources and Outline (Key + All modes) supports multi-token case-insensitive matching.
+  expect(normalizeSearchQuery('  SQLite   WAL  ')).toEqual(['sqlite', 'wal']);
+  expect(filterResourcesBySearch(resources, 'paseo docs').map((r) => r.title)).toEqual(['Paseo Docs']);
+  expect(filterResourcesBySearch(resources, 'pull 7').map((r) => r.title)).toEqual(['org/repo#7']);
+  expect(filterResourcesBySearch(resources, 't8 app').map((r) => r.title)).toEqual(['app.ts']);
+  expect(filterResourcesBySearch(resources, 'missing-token')).toEqual([]);
+
+  const chA = {
+    ...sampleChapter(1, 'Database design', [
+      { kind: 'decision', text: 'Adopt SQLite WAL mode for concurrent reads', turn: 's:ab12#2' },
+      { kind: 'failure', text: 'TLS handshake timeout on remote host', turn: 's:ab12#4' },
+    ]),
+    outcome: { text: 'WAL shipped cleanly', sources: ['s:ab12#4'] },
+  };
+  const chRoutine = { ...sampleChapter(2, 'Lint cleanup', []), outcome: { text: 'Formatted prettier config', sources: ['s:ab12#8'] } };
+  const groups = [
+    { chapter: chA, children: [{ key: 'n:2.1', kind: 'output' as const, text: 'Enabled WAL pragma', turn: 2, address: 's:ab12#2.1', matchTexts: [] }] },
+    { chapter: chRoutine, children: [] },
+  ];
+  const timeline = buildKeyTimeline(groups, null);
+  const hitMoment = filterKeyTimelineBySearch(timeline, 'tls timeout');
+  expect(hitMoment).toHaveLength(1);
+  expect(hitMoment[0]?.kind === 'chapter' && hitMoment[0].moments.map((m) => m.kind)).toEqual(['failure']);
+
+  const hitRoutine = filterKeyTimelineBySearch(timeline, 'prettier');
+  expect(hitRoutine).toHaveLength(1);
+  expect(hitRoutine[0]?.kind).toBe('routine_group');
+
+  const hitTurnHeader = filterKeyTimelineBySearch(timeline, 'configure pragma', [{ turn: 2, title: 'Configure WAL pragma' }]);
+  expect(hitTurnHeader).toHaveLength(1);
+  expect(hitTurnHeader[0]?.kind === 'chapter' && hitTurnHeader[0].group.chapter.position).toBe(1);
+  expect(filterKeyTimelineBySearch(timeline, 'nonexistent')).toEqual([]);
+
+  // Topic-scoped resource filtering isolates resources belonging to one topic's chapters.
+  expect(filterResourcesByTopic(resources, null)).toBe(resources);
+  expect(
+    filterResourcesByTopic(resources, { key: 'docs', label: 'Docs', color: '#4f6ef7', chapterPositions: [1, 3] }).map((r) => r.title),
+  ).toEqual(['spec.md', 'org/repo#7', 'Paseo Docs']);
+});
+
+test('Topic Evolution Tree groups interleaved chapters, computes resume gaps, builds Thread Minimap, and scopes defaults', () => {
+  // Multi-topic sessions default to `topics`, while single-topic/untagged sessions stay on `timeline`.
+  expect(resolveOutlineViewMode(null, 0)).toBe('timeline');
+  expect(resolveOutlineViewMode(null, 1)).toBe('timeline');
+  expect(resolveOutlineViewMode('topics', 1)).toBe('timeline');
+  expect(resolveOutlineViewMode(null, 2)).toBe('topics');
+  expect(resolveOutlineViewMode('timeline', 3)).toBe('timeline');
+
+  const ch1 = {
+    ...sampleChapter(1, 'Initial Auth flow', [
+      { kind: 'decision', text: 'Use Ed25519 JWT signing', turn: 's:ab12#2' },
+    ]),
+    tag: 'Auth',
+    first_turn: 's:ab12#1',
+    last_turn: 's:ab12#4',
+    outcome: { text: 'JWT flow drafted', sources: ['s:ab12#4'] },
+  };
+  const ch2 = {
+    ...sampleChapter(2, 'Auth lint & tests', []),
+    tag: 'auth',
+    first_turn: 's:ab12#5',
+    last_turn: 's:ab12#6',
+    outcome: { text: 'Formatted auth tests', sources: ['s:ab12#6'] },
+  };
+  const ch3 = {
+    ...sampleChapter(3, 'Sidebar visual redesign', [
+      { kind: 'result', text: 'Shipped bordered card layout', turn: 's:ab12#9' },
+    ]),
+    tag: 'Session Map',
+    first_turn: 's:ab12#7',
+    last_turn: 's:ab12#10',
+    outcome: { text: 'Cards shipped', sources: ['s:ab12#10'] },
+  };
+  const ch4 = {
+    ...sampleChapter(4, 'Release notes cleanup', []),
+    tag: null,
+    first_turn: 's:ab12#11',
+    last_turn: 's:ab12#12',
+    outcome: { text: 'Updated README', sources: ['s:ab12#12'] },
+  };
+  const ch5 = {
+    ...sampleChapter(5, 'Refresh token race fix', [
+      { kind: 'failure', text: 'Concurrent refresh invalidated session', turn: 's:ab12#14' },
+      { kind: 'decision', text: 'Serialize refresh calls per device', turn: 's:ab12#16' },
+    ]),
+    tag: 'Auth',
+    first_turn: 's:ab12#13',
+    last_turn: 's:ab12#17',
+    closed: false,
+    outcome: { text: 'Serialized refresh mutex', sources: ['s:ab12#17'] },
+  };
+
+  const chapters = [ch1, ch2, ch3, ch4, ch5];
+  const topics = collectChapterTopics(chapters);
+  const groups = chapters.map((chapter) => ({ chapter, children: [] as [] }));
+  const resources: SessionResource[] = [
+    { key: 'file:/repo/src/auth.ts', kind: 'file', role: 'edited', title: 'auth.ts', subtitle: 'src/auth.ts', path: '/repo/src/auth.ts', chapter: 1, turn: 3, address: 's:ab12#3.1', match_texts: ['auth.ts'], mentions: 1 },
+    { key: 'file:/repo/src/map.tsx', kind: 'file', role: 'edited', title: 'map.tsx', subtitle: 'src/map.tsx', path: '/repo/src/map.tsx', chapter: 3, turn: 9, address: 's:ab12#9.1', match_texts: ['map.tsx'], mentions: 1 },
+    { key: 'file:/repo/src/refresh.ts', kind: 'file', role: 'edited', title: 'refresh.ts', subtitle: 'src/refresh.ts', path: '/repo/src/refresh.ts', chapter: 5, turn: 16, address: 's:ab12#16.1', match_texts: ['refresh.ts'], mentions: 2 },
+  ];
+
+  // Thread minimap merges consecutive same-topic chapters (ch1 + ch2 -> one Auth span) and preserves interleaving.
+  const minimap = buildThreadMinimap(chapters, topics);
+  expect(minimap.map((s) => ({ topicKey: s.topicKey, label: s.label, positions: s.chapterPositions, turns: s.turnCount }))).toEqual([
+    { topicKey: 'auth', label: 'Auth', positions: [1, 2], turns: 6 },
+    { topicKey: 'session map', label: 'Session Map', positions: [3], turns: 4 },
+    { topicKey: UNTAGGED_TOPIC_KEY, label: UNTAGGED_TOPIC_LABEL, positions: [4], turns: 2 },
+    { topicKey: 'auth', label: 'Auth', positions: [5], turns: 5 },
+  ]);
+
+  // Topic tree orders most-recently-active branch first (Auth with open ch5, then General ch4, then Session Map ch3).
+  const tree = buildTopicTree(groups, topics, resources);
+  expect(tree.map((b) => ({
+    key: b.key,
+    label: b.label,
+    isMostRecent: b.isMostRecent,
+    hasOpenChapter: b.hasOpenChapter,
+    chapterCount: b.chapterCount,
+    momentCount: b.momentCount,
+    resourceCount: b.resourceCount,
+    positions: b.chapterPositions,
+  }))).toEqual([
+    { key: 'auth', label: 'Auth', isMostRecent: true, hasOpenChapter: true, chapterCount: 3, momentCount: 3, resourceCount: 2, positions: [1, 2, 5] },
+    { key: UNTAGGED_TOPIC_KEY, label: UNTAGGED_TOPIC_LABEL, isMostRecent: false, hasOpenChapter: false, chapterCount: 1, momentCount: 0, resourceCount: 0, positions: [4] },
+    { key: 'session map', label: 'Session Map', isMostRecent: false, hasOpenChapter: false, chapterCount: 1, momentCount: 1, resourceCount: 1, positions: [3] },
+  ]);
+
+  // Inside Auth branch: ch1 -> routine(ch2) -> ch5 with exact interleaved resume gap after Session Map + General.
+  const authBranch = tree[0]!;
+  expect(authBranch.entries.map((item) => ({
+    kind: item.kind,
+    gap: item.gapFromPrevious,
+  }))).toEqual([
+    { kind: 'chapter', gap: null },
+    { kind: 'routine_group', gap: null },
+    { kind: 'chapter', gap: { interleavedChapters: 2, interleavedTopics: ['Session Map', UNTAGGED_TOPIC_LABEL] } },
+  ]);
+
+  // Moment-kind filter keeps only matching branches and omits same-topic skipped chapters from interleaved gap count.
+  const decisionTree = buildTopicTree(groups, topics, resources, 'decision');
+  expect(decisionTree).toHaveLength(1);
+  expect(decisionTree[0]!.key).toBe('auth');
+  expect(decisionTree[0]!.entries.map((e) => e.gapFromPrevious)).toEqual([
+    null,
+    { interleavedChapters: 2, interleavedTopics: ['Session Map', UNTAGGED_TOPIC_LABEL] },
+  ]);
+
+  // Multi-token search matching a topic name preserves the full branch; matching a specific moment narrows cleanly.
+  const searchTopic = buildTopicTree(groups, topics, resources, null, 'session map');
+  expect(searchTopic.map((b) => b.key)).toEqual(['session map']);
+  const searchFailure = buildTopicTree(groups, topics, resources, null, 'concurrent refresh');
+  expect(searchFailure.map((b) => b.key)).toEqual(['auth']);
+  expect(searchFailure[0]!.entries).toHaveLength(1);
+  expect(searchFailure[0]!.entries[0]!.kind === 'chapter' && searchFailure[0]!.entries[0]!.entry.moments.map((m) => m.kind)).toEqual(['failure']);
+
+  // Default expansion: 3+ branches opens only the most recent; active filter opens all; compact 2-branch opens both.
+  expect([...defaultOpenTopicBranches(tree, false)]).toEqual(['auth']);
+  expect([...defaultOpenTopicBranches(tree, true)]).toEqual(['auth', UNTAGGED_TOPIC_KEY, 'session map']);
+  const twoBranchTree = buildTopicTree(groups.filter((g) => g.chapter.position !== 4), topics, resources);
+  expect([...defaultOpenTopicBranches(twoBranchTree, false)]).toEqual(['auth', 'session map']);
+});
+
+test('floating overlay scrollbar geometry hides when content fits and maps scroll/drag/track presses cleanly', () => {
+  expect(computeFloatingThumb(400, 400, 0)).toBeNull();
+  expect(computeFloatingThumb(400, 402, 0)).toBeNull();
+  expect(computeFloatingThumb(0, 800, 0)).toBeNull();
+
+  // 400px viewport, 1200px content -> track = 392px, thumb = round(400/1200 * 392) = 131px.
+  const topGeom = computeFloatingThumb(400, 1200, 0);
+  expect(topGeom).toEqual({
+    top: FLOATING_SCROLL_INSET,
+    height: 131,
+    maxScroll: 800,
+    maxThumbTop: 261,
+  });
+
+  const bottomGeom = computeFloatingThumb(400, 1200, 800);
+  expect(bottomGeom?.top).toBe(FLOATING_SCROLL_INSET + 261);
+
+  // Very long content clamps thumb height at FLOATING_SCROLL_MIN_THUMB.
+  const hugeGeom = computeFloatingThumb(300, 30_000, 15_000);
+  expect(hugeGeom?.height).toBe(FLOATING_SCROLL_MIN_THUMB);
+
+  // Dragging halfway across the track scrolls halfway through maxScroll and clamps cleanly at bounds.
+  expect(Math.round(scrollTopForThumbDelta(0, 130.5, 800, 261))).toBe(400);
+  expect(scrollTopForThumbDelta(0, -100, 800, 261)).toBe(0);
+  expect(scrollTopForThumbDelta(400, 999, 800, 261)).toBe(800);
+
+  // Clicking the middle of the track centers the thumb and scrolls halfway.
+  expect(Math.round(scrollTopForTrackPress(200, topGeom!))).toBe(400);
+  expect(scrollTopForTrackPress(0, topGeom!)).toBe(0);
+  expect(scrollTopForTrackPress(400, topGeom!)).toBe(800);
 });
