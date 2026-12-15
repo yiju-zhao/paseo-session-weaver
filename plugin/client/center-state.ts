@@ -27,15 +27,38 @@ export type ModelCatalogEntry = RpcOutput<typeof modelCatalog>['providers'][numb
 export type PaseoToolsData = PaseoToolsState;
 export type LastSyncEntry = RpcOutput<typeof importProgress>['lastSync'][number];
 
+export type RemoteConnectMethod = 'paseo-host' | 'pairing' | 'manual';
+
 export type RemoteDraft = {
-  manual: boolean;
+  method?: RemoteConnectMethod;
+  manual?: boolean;
+  hostServerId?: string;
+  hostLabel?: string;
   pairingCode: string;
   url: string;
   token: string;
   certSha256?: string;
 };
 
-export type RemoteConnectPayload = { pairingCode: string } | { url: string; token?: string; certSha256?: string };
+export type RemoteConnectPayload =
+  | { transport: 'paseo-host'; hostServerId: string; hostLabel?: string }
+  | { pairingCode: string }
+  | { url: string; token?: string; certSha256?: string };
+
+/** Human-friendly display label for a connected or configured remote Host Mode center. */
+export function formatRemoteTarget(input: {
+  remoteTransport?: 'https' | 'paseo-host';
+  remoteHostLabel?: string | null;
+  remoteServerId?: string | null;
+  remoteUrl?: string;
+} | undefined): string {
+  if (!input) return '';
+  if (input.remoteTransport === 'paseo-host') {
+    if (input.remoteHostLabel) return `${input.remoteHostLabel} (Paseo host)`;
+    if (input.remoteServerId) return `Paseo host (${input.remoteServerId})`;
+  }
+  return input.remoteUrl ?? '';
+}
 
 /**
  * Canonical React Query keys shared across Base screens, Settings, and Onboarding so
@@ -108,7 +131,14 @@ export function invalidateCenterQueries(
 export function shouldCacheRemoteAction(input: RpcInput<typeof remoteCenterConfig>): boolean {
   if (input.action === 'reveal_pairing' || input.action === 'reveal_local_token') return false;
   if (input.action === 'test') {
-    return input.pairingCode === undefined && input.url === undefined && input.token === undefined && input.certSha256 === undefined;
+    return input.transport === undefined
+      && input.hostServerId === undefined
+      && input.hostLabel === undefined
+      && input.pluginId === undefined
+      && input.pairingCode === undefined
+      && input.url === undefined
+      && input.token === undefined
+      && input.certSha256 === undefined;
   }
   return true;
 }
@@ -143,8 +173,23 @@ export function sameRemoteUrl(a: string | undefined, b: string | undefined): boo
   }
 }
 
+function resolveDraftMethod(draft: RemoteDraft): RemoteConnectMethod {
+  if (draft.method) return draft.method;
+  return draft.manual ? 'manual' : 'pairing';
+}
+
 export function buildRemoteDraftPayload(draft: RemoteDraft): RemoteConnectPayload {
-  if (!draft.manual && draft.pairingCode.trim()) {
+  const method = resolveDraftMethod(draft);
+  if (method === 'paseo-host') {
+    const hostServerId = draft.hostServerId?.trim() ?? '';
+    const hostLabel = draft.hostLabel?.trim() || undefined;
+    return {
+      transport: 'paseo-host',
+      hostServerId,
+      ...(hostLabel ? { hostLabel } : {}),
+    };
+  }
+  if (method === 'pairing' && draft.pairingCode.trim()) {
     return { pairingCode: draft.pairingCode.trim() };
   }
   const certSha256 = draft.certSha256?.trim() || undefined;
@@ -158,7 +203,11 @@ export function buildRemoteDraftPayload(draft: RemoteDraft): RemoteConnectPayloa
 export function canSubmitRemoteDraft(
   draft: RemoteDraft & { isConnectedClient: boolean; savedRemoteUrl?: string },
 ): boolean {
-  if (draft.manual) {
+  const method = resolveDraftMethod(draft);
+  if (method === 'paseo-host') {
+    return Boolean(draft.hostServerId?.trim());
+  }
+  if (method === 'manual') {
     if (!draft.url.trim()) return false;
     if (draft.token.trim()) return true;
     return draft.isConnectedClient && sameRemoteUrl(draft.url, draft.savedRemoteUrl);

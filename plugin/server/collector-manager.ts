@@ -17,9 +17,10 @@ import { isLoaded, type PaseoSdk } from './collector/sdk.ts';
 import { StateDir } from './collector/state-store.ts';
 import { executeIngestOp, inProcessClient, parseIngestPayload } from './in-process.ts';
 import {
-  createRemoteCollectorClient, enrollRemoteCollector,
+  createRemoteCollectorClient, enrollRemoteCollector, remoteTargetLabel, remoteTargetUrl,
   type RemoteCenterSettings, type RemoteCollectorHandlers,
 } from './remote-center.ts';
+import type { PaseoHostTransport } from './paseo-host-transport.ts';
 import { openSource, optionalFileCounter, type repositoryReads } from './route.ts';
 import { selectSource } from './sources.ts';
 import { RemoteWorkspaces, type UnknownFileCount } from './workspaces.ts';
@@ -76,6 +77,7 @@ export type CollectorManagerDeps = {
   ) => Promise<OpenedSource>;
   optionalFileCounter?: typeof optionalFileCounter;
   createCollector?: (config: PaseoCollectorConfig, deps: CollectorDeps) => CollectorWorker;
+  paseoHost?: PaseoHostTransport;
   createRemoteClient?: typeof createRemoteCollectorClient;
   enrollRemoteCollector?: typeof enrollRemoteCollector;
   listHosts?: () => Promise<CollectorHostDirectory>;
@@ -459,8 +461,11 @@ export class CollectorManager {
 
     const enroll = this.deps.enrollRemoteCollector ?? enrollRemoteCollector;
     const createRemoteClient = this.deps.createRemoteClient ?? createRemoteCollectorClient;
+    const transportOpts = this.deps.paseoHost ? { paseoHost: this.deps.paseoHost } : undefined;
+    const targetKey = remoteTargetUrl(target);
+    const targetDisplay = remoteTargetLabel(target);
     try {
-      const enrolled = await enroll(target, { serverId: this.deps.daemonServerId, label });
+      const enrolled = await enroll(target, { serverId: this.deps.daemonServerId, label }, transportOpts);
       if (this.isAborted(gen)) return;
       if (enrolled.mode === 'collected_by_primary') {
         this.collectionMode = 'collected_by_primary';
@@ -469,7 +474,7 @@ export class CollectorManager {
         await this.stopWorker(this.deps.daemonServerId);
       } else {
         this.collectionMode = 'push';
-        const sameSource = this.remotePushSource?.sourceId === enrolled.sourceId && this.remotePushTargetUrl === target.url;
+        const sameSource = this.remotePushSource?.sourceId === enrolled.sourceId && this.remotePushTargetUrl === targetKey;
         if (this.workers.has(this.deps.daemonServerId) && !sameSource) {
           await this.stopWorker(this.deps.daemonServerId);
         }
@@ -481,20 +486,20 @@ export class CollectorManager {
           };
           const started = await this.startWorker(
             source,
-            createRemoteClient(target, { serverId: source.serverId, label }),
+            createRemoteClient(target, { serverId: source.serverId, label }, transportOpts),
             {
               mode: 'remote-push',
               stateDir: join(this.deps.stateRoot, 'remote-push', source.sourceId),
-              stateServer: target.url,
+              stateServer: targetKey,
               isActive: () => this.isRemotePushActive(),
               useRemoteWorkspaces: false,
-              logLine: `auto-pushing ${source.sourceId} sessions to remote center ${target.url}`,
+              logLine: `auto-pushing ${source.sourceId} sessions to remote center ${targetDisplay}`,
             },
             gen,
           );
           if (started) {
             this.remotePushSource = source;
-            this.remotePushTargetUrl = target.url;
+            this.remotePushTargetUrl = targetKey;
           }
         }
       }

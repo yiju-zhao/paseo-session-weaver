@@ -19,7 +19,7 @@ import {
 } from '../shared/settings-nav.ts';
 import { AreaSettings, SessionMapSettings } from './base/settings.tsx';
 import { useCatalogDetails } from './catalog-details.ts';
-import { queryKeys, useCenterStatus, useModelProviders } from './center-state.ts';
+import { formatRemoteTarget, queryKeys, useCenterStatus, useModelProviders } from './center-state.ts';
 import { useGuideLocale, useGuideT, type CenterUiMode } from './guide.tsx';
 import { ModelSettings } from './models.tsx';
 import { SetupGate } from './onboarding.tsx';
@@ -374,7 +374,7 @@ export function SettingsScreen(props: SettingsScreenProps): ReactElement {
   const settingsMode: SettingsMode = isRemoteMode ? 'remote' : 'local';
   const actualMode: CenterUiMode = isRemoteMode ? 'client' : 'host';
   const viewMode: CenterUiMode = selectedMode ?? actualMode;
-  const remoteUrl = centerQuery.data?.remoteUrl ?? '';
+  const remoteUrl = formatRemoteTarget(centerQuery.data);
 
   useEffect(() => {
     const mode = centerQuery.data?.mode;

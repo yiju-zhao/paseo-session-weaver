@@ -90,7 +90,7 @@ describe('remote-center config helpers', () => {
     expect(saved).toEqual({ url: 'https://100.64.0.1:7718', token: 'secret-token-abcd', certSha256: fp });
     expect(readRemoteCenter(configPath)).toEqual(saved);
     expect(readRemoteCenterState(configPath)).toEqual({ status: 'valid', settings: saved });
-    expect(tokenLast4(saved.token)).toBe('abcd');
+    expect('token' in saved ? tokenLast4(saved.token) : null).toBe('abcd');
     expect(tokenLast4('abc')).toBeNull();
 
     if (process.platform !== 'win32') {

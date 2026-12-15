@@ -9,7 +9,8 @@ import { config as fixtureConfig } from '../../tests/helpers/center.ts';
 import { CenterRuntime } from '../server/center-runtime.ts';
 import { DatabaseProblem, openPluginDatabase } from '../server/database.ts';
 import {
-  encodePairingCode, parsePairingCode, readRemoteCenter, remoteConfigPath, type RemotePingResult,
+  encodePairingCode, isPaseoHostRemote, parsePairingCode, readRemoteCenter, remoteConfigPath, remoteTargetUrl,
+  type RemoteCenterSettings, type RemotePingResult,
 } from '../server/remote-center.ts';
 
 describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
@@ -55,7 +56,7 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     const onModeChanged = vi.fn();
     const onRefreshCollectors = vi.fn();
     const startCalls: Array<{ listen: string | undefined; hasTls: boolean; fresh?: boolean }> = [];
-    const pingCalls: Array<{ url: string; token: string; certSha256?: string }> = [];
+    const pingCalls: Array<{ url: string; token: string; certSha256?: string; transport?: 'https' | 'paseo-host'; serverId?: string }> = [];
 
     const runtime = new CenterRuntime({
       paths: { daemonHome, configPath, stateRoot },
@@ -78,6 +79,11 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
       },
       openPluginDatabase: overrides?.openDatabase ?? openPluginDatabase,
       pingRemoteCenter: async (remote) => {
+        if (isPaseoHostRemote(remote)) {
+          pingCalls.push({ url: remoteTargetUrl(remote), token: '', transport: 'paseo-host', serverId: remote.serverId });
+          if (overrides?.pingResult) return overrides.pingResult(remoteTargetUrl(remote), '');
+          return { ok: true, serverId: remote.serverId, version: '0.3.0', pluginId: remote.pluginId ?? 'task-manager' };
+        }
         pingCalls.push({ url: remote.url, token: remote.token, ...(remote.certSha256 ? { certSha256: remote.certSha256 } : {}) });
         if (overrides?.pingResult) return overrides.pingResult(remote.url, remote.token);
         return { ok: true, serverId: 'srv_primary_remote', version: '0.2.2' };
@@ -579,5 +585,118 @@ describe('CenterRuntime lifecycle and Host/Client mode transitions', () => {
     expect(fx.runtime.isRemoteMode).toBe(true);
     expect(fx.runtime.currentCenter()).toBeUndefined();
     expect(timeline).toEqual(['beforeStop', 'center.stop', 'modeChanged', 'release', 'refreshCollectors']);
+  });
+
+  it('switches to paseo-host Client Mode, persists discovered pluginId, and releases the route on switch back to Host Mode', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'center-runtime-paseo-host-'));
+    dirs.push(dir);
+    const daemonHome = join(dir, 'daemon');
+    const configDir = join(dir, 'config');
+    const stateRoot = join(dir, 'state');
+    const dataDir = join(dir, 'data');
+    mkdirSync(daemonHome, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(stateRoot, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({
+      ...fixtureConfig,
+      listen: '127.0.0.1',
+      collectors: {},
+      dbPath: join(dataDir, 'center.db'),
+      understanding: { enabled: false },
+    }, null, 2) + '\n');
+
+    const releaseActive = vi.fn(async () => {});
+    const pingSpy = vi.fn(async (target: RemoteCenterSettings, opts?: { ephemeral?: boolean }) => ({
+      ok: true as const,
+      serverId: isPaseoHostRemote(target) ? target.serverId : 'srv_https',
+      version: '0.3.0',
+      pluginId: 'paseo-task-manager',
+      ...(opts ? {} : {}),
+    }));
+
+    const runtime = new CenterRuntime({
+      paths: { daemonHome, configPath, stateRoot },
+      daemonServerId: 'srv_laptop',
+      webDir: dir,
+      log: () => {},
+      upstream: undefined,
+      paseoHostSelection: () => ({ selected: [], total: 1 }),
+      paseoRunner: async () => ({ ok: false, kind: 'other', message: 'unused', durationMs: 0 }),
+      claudeModels: async () => [],
+      paseoModels: async () => [],
+      mountExtra: () => {},
+      getRemoteCollectionMode: () => 'push',
+      onBeforeStopLocal: async () => {},
+      onModeChanged: () => {},
+      onRefreshCollectors: () => {},
+      paseoHost: {
+        ping: pingSpy,
+        invoke: vi.fn(),
+        subscribe: vi.fn(),
+        enrollCollector: vi.fn(),
+        createCollectorClient: vi.fn(),
+        releaseActive,
+        close: vi.fn(async () => {}),
+      },
+      startCenter: async (opts) => startCenter({ ...opts, config: { ...opts.config, port: 0 } }),
+    });
+    runtimes.push(runtime);
+    await runtime.boot();
+
+    // Reject self-connect.
+    await expect(runtime.configureRemote({
+      action: 'save',
+      transport: 'paseo-host',
+      hostServerId: 'srv_laptop',
+    })).rejects.toThrow(/itself/);
+
+    // Save paired Paseo host target; discovered pluginId is persisted.
+    const saved = await runtime.configureRemote({
+      action: 'save',
+      transport: 'paseo-host',
+      hostServerId: 'srv_relay_primary',
+      hostLabel: 'Relay Primary',
+    });
+    expect(saved).toMatchObject({
+      mode: 'remote',
+      remoteTransport: 'paseo-host',
+      remoteUrl: 'paseo://srv_relay_primary',
+      remoteHostLabel: 'Relay Primary',
+      remotePluginId: 'paseo-task-manager',
+      hasRemoteToken: false,
+      remoteConnected: true,
+      remoteServerId: 'srv_relay_primary',
+    });
+    expect(readRemoteCenter(configPath)).toEqual({
+      transport: 'paseo-host',
+      serverId: 'srv_relay_primary',
+      label: 'Relay Primary',
+      pluginId: 'paseo-task-manager',
+    });
+    expect(await runtime.status({})).toMatchObject({
+      mode: 'remote',
+      remoteTransport: 'paseo-host',
+      remoteHostLabel: 'Relay Primary',
+      remoteServerId: 'srv_relay_primary',
+      running: true,
+    });
+
+    // Draft test against another host uses ephemeral ping.
+    await runtime.configureRemote({
+      action: 'test',
+      transport: 'paseo-host',
+      hostServerId: 'srv_other',
+    });
+    expect(pingSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ transport: 'paseo-host', serverId: 'srv_other' }),
+      { ephemeral: true },
+    );
+
+    // Switch back to local releases active routed client.
+    await runtime.configureRemote({ action: 'clear' });
+    expect(releaseActive).toHaveBeenCalledWith();
+    expect(runtime.isRemoteMode).toBe(false);
   });
 });

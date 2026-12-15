@@ -1,4 +1,4 @@
-import { Platform, Text, View, type TextStyle } from 'react-native';
+import { Platform, Pressable, Text, View, type TextStyle } from 'react-native';
 import { useEffect, useRef, useState } from 'react';
 import { useHosts, usePaseo, useSettings, useRpc, useSubscription, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -10,8 +10,8 @@ import { settings } from '../shared/settings.ts';
 import { mergeConnectedHosts } from './base/host-model.ts';
 import { isCurrentDeviceHost, partitionHostProgress, summarizeHostProgress } from './base/settings.tsx';
 import {
-  BASE_QUERY_PREFIX, buildRemoteDraftPayload, canSubmitRemoteDraft, isLoopbackListen, queryKeys, sameRemoteUrl,
-  useCenterStatus, useHostDirectory, useRemoteConnection,
+  BASE_QUERY_PREFIX, buildRemoteDraftPayload, canSubmitRemoteDraft, formatRemoteTarget, isLoopbackListen, queryKeys,
+  sameRemoteUrl, useCenterStatus, useHostDirectory, useRemoteConnection, type RemoteConnectMethod,
 } from './center-state.ts';
 import { registerHost } from './register-host.ts';
 import { HISTORY_IMPORT_DETAILS, HistoryImportProgress } from './source-settings.tsx';
@@ -91,7 +91,7 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
 
   return <SettingsSection
     title="Client host pairing"
-    description="Share this Host Mode center over HTTPS with other Paseo hosts (such as mbp or gx10). Switch those hosts to Client Mode and paste one sw-pair:// code."
+    description="Share this Host Mode center with Client Mode hosts. Hosts already paired to this server in Paseo (including over Paseo Relay) can connect directly without enabling HTTPS below; otherwise enable HTTPS and copy one sw-pair:// code."
     trailing={badge}>
     {!state ? <SettingsRow label="Checking network settings…" error={error || undefined} /> : <>
       <SettingsRow
@@ -155,11 +155,15 @@ export function HostPairingSettings({ hostId }: { hostId?: string } = {}) {
 
 /** Client Mode → Connection: pair with a Host Mode primary center and configure companion display. */
 export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: string; onConnected?: () => void }) {
+  const { colors, compact, font } = useSettingsLook();
   const remote = useRemoteConnection({ hostId, onConnected });
   const prefs = useSettings(settings);
   const [editing, setEditing] = useState(false);
-  const [manualFields, setManualFields] = useState(false);
+  const [method, setMethod] = useState<RemoteConnectMethod>('paseo-host');
+  const [userPickedMethod, setUserPickedMethod] = useState(false);
   const [formRevision, bumpForm] = useState(0);
+  const [draftHostServerId, setDraftHostServerId] = useState('');
+  const [draftHostLabel, setDraftHostLabel] = useState('');
   const [draftPairing, setDraftPairing] = useState('');
   const [draftUrl, setDraftUrl] = useState('');
   const [draftToken, setDraftToken] = useState('');
@@ -167,20 +171,54 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
 
   const { state, busy, notice } = remote;
   const error = remote.error || remote.loadError;
-  const seededUrl = useRef(false);
+  const isConnectedClient = state?.mode === 'remote';
+  const showForm = !isConnectedClient || editing;
+  const { directory, failed: directoryFailed } = useHostDirectory({ hostId, enabled: showForm });
+  const pairedHosts = (directory?.hosts ?? []).filter((entry): entry is typeof entry & { serverId: string } => Boolean(entry.serverId));
+  const seeded = useRef(false);
 
   useEffect(() => {
-    if (state && !seededUrl.current) {
-      seededUrl.current = true;
-      setDraftUrl(state.remoteUrl);
+    if (state && !seeded.current) {
+      seeded.current = true;
+      if (state.remoteTransport === 'paseo-host') {
+        setMethod('paseo-host');
+        setDraftHostServerId(state.remoteServerId ?? '');
+        setDraftHostLabel(state.remoteHostLabel ?? '');
+      } else if (state.mode === 'remote') {
+        setMethod('pairing');
+        setDraftUrl(state.remoteUrl);
+      }
     }
   }, [state]);
 
-  const isConnectedClient = state?.mode === 'remote';
-  const showForm = !isConnectedClient || editing;
-  const draft = { manual: manualFields, pairingCode: draftPairing, url: draftUrl, token: draftToken, certSha256: draftCertSha256 };
-  const urlMatchesSaved = isConnectedClient && sameRemoteUrl(draftUrl, state?.remoteUrl);
-  const canSubmitDraft = canSubmitRemoteDraft({ ...draft, isConnectedClient, savedRemoteUrl: state?.remoteUrl });
+  useEffect(() => {
+    if (!showForm || userPickedMethod || isConnectedClient || !directory) return;
+    if (pairedHosts.length > 0) {
+      setMethod('paseo-host');
+      if (!draftHostServerId) {
+        const preferred = pairedHosts.find((h) => h.status === 'online') ?? pairedHosts[0];
+        if (preferred) {
+          setDraftHostServerId(preferred.serverId);
+          setDraftHostLabel(preferred.label ?? preferred.serverId);
+        }
+      }
+    } else {
+      setMethod('pairing');
+    }
+  }, [showForm, userPickedMethod, isConnectedClient, directory, pairedHosts.length, draftHostServerId]);
+
+  const draft = {
+    method,
+    hostServerId: draftHostServerId,
+    hostLabel: draftHostLabel,
+    pairingCode: draftPairing,
+    url: draftUrl,
+    token: draftToken,
+    certSha256: draftCertSha256,
+  };
+  const isPaseoHostConnected = state?.remoteTransport === 'paseo-host';
+  const urlMatchesSaved = isConnectedClient && !isPaseoHostConnected && sameRemoteUrl(draftUrl, state?.remoteUrl);
+  const canSubmitDraft = canSubmitRemoteDraft({ ...draft, isConnectedClient: isConnectedClient && !isPaseoHostConnected, savedRemoteUrl: state?.remoteUrl });
 
   async function testConnection(useDraft: boolean) {
     const next = await remote.test(useDraft ? buildRemoteDraftPayload(draft) : undefined);
@@ -196,17 +234,135 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
     setDraftPairing('');
     setDraftToken('');
     setDraftCertSha256('');
-    remote.setNotice(`Connected to ${next.remoteUrl} in Client Mode. Local database stopped; this host’s sessions will sync automatically.`);
+    remote.setNotice(`Connected to ${formatRemoteTarget(next) || next.remoteUrl} in Client Mode. Local database stopped; this host’s sessions will sync automatically.`);
   }
 
   const collectionHint = state?.remoteCollectionMode === 'push'
-    ? 'Auto-pushing this host’s sessions to the Host Mode center (no daemon pairing needed).'
+    ? 'Auto-pushing this host’s sessions to the Host Mode center (no reverse daemon pairing needed).'
     : state?.remoteCollectionMode === 'collected_by_primary'
       ? 'This host’s sessions are already collected directly by the Host Mode center.'
       : 'Negotiating automatic session sync with the Host Mode center…';
 
+  const methodOptions: ReadonlyArray<{ id: RemoteConnectMethod; label: string }> = [
+    { id: 'paseo-host', label: 'Paired Paseo host' },
+    { id: 'pairing', label: 'sw-pair:// code' },
+    { id: 'manual', label: 'Manual HTTPS' },
+  ];
+
   const pairingForm = <View key={formRevision}>
-    {!manualFields ? (
+    <View style={{
+      paddingHorizontal: 16,
+      paddingVertical: compact ? 10 : 12,
+      borderBottomWidth: 1,
+      borderColor: colors.border,
+      gap: 8,
+    }}>
+      <Text style={{ ...font(-1), fontWeight: '500', color: colors.foreground }}>Connection method</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+        {methodOptions.map((opt) => {
+          const active = method === opt.id;
+          return <Pressable
+            key={opt.id}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: active }}
+            disabled={busy}
+            onPress={() => {
+              setMethod(opt.id);
+              setUserPickedMethod(true);
+              remote.setError('');
+            }}
+            style={({ pressed }) => ({
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: active ? colors.accent : colors.border,
+              backgroundColor: active ? colors.accent : pressed ? colors.surface2 : colors.surface0,
+              opacity: busy ? 0.5 : 1,
+            })}
+          >
+            <Text style={{ ...font(-1), fontWeight: '500', color: active ? colors.accentForeground : colors.foreground }}>
+              {opt.label}
+            </Text>
+          </Pressable>;
+        })}
+      </View>
+    </View>
+
+    {method === 'paseo-host' ? (
+      <View style={{ borderBottomWidth: 1, borderColor: colors.border }}>
+        <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: 6, gap: 2 }}>
+          <Text style={{ ...font(-1), fontWeight: '500', color: colors.foreground }}>Select a paired Host Mode server</Text>
+          <Text style={{ ...font(-2), color: colors.foregroundMuted }}>
+            Reuses this daemon’s existing Paseo host link (works over Paseo Relay E2EE, SSH, or LAN) with no open port or token required.
+          </Text>
+        </View>
+        {!directory && !directoryFailed && (
+          <SettingsRow label="Loading paired Paseo hosts…" />
+        )}
+        {directoryFailed && !directory && (
+          <SettingsRow label="Could not load paired Paseo hosts" hint="Check your local Paseo daemon connection or use a sw-pair:// code." />
+        )}
+        {directory && pairedHosts.length === 0 && (
+          <SettingsRow
+            label="No paired remote Paseo hosts"
+            hint="Pair your Host Mode server in Paseo Host Settings first (supports Paseo Relay), or switch to sw-pair:// code."
+          />
+        )}
+        {pairedHosts.map((entry) => {
+          const selected = draftHostServerId === entry.serverId;
+          const online = entry.status === 'online';
+          const label = entry.label || entry.serverId;
+          const statusInfo = DIRECTORY_STATUS_LABEL[entry.status] ?? { label: entry.status, tone: 'muted' as SettingsTone };
+          return <Pressable
+            key={entry.registrationId}
+            accessibilityRole="radio"
+            accessibilityLabel={label}
+            accessibilityState={{ checked: selected }}
+            disabled={busy}
+            onPress={() => {
+              setDraftHostServerId(entry.serverId);
+              setDraftHostLabel(label);
+              remote.setError('');
+            }}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 10,
+              paddingHorizontal: 16,
+              paddingVertical: compact ? 10 : 11,
+              borderTopWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: pressed ? colors.surface2 : selected ? colors.surface0 : 'transparent',
+            })}
+          >
+            <View style={{
+              width: 15,
+              height: 15,
+              borderRadius: 7.5,
+              borderWidth: 1.5,
+              borderColor: selected ? colors.accent : colors.foregroundMuted,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}>
+              {selected && <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.accent }} />}
+            </View>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Text numberOfLines={1} style={{ ...font(), fontWeight: selected ? '600' : '400', color: colors.foreground }}>
+                  {label}
+                </Text>
+                <SettingsBadge dot tone={online ? 'success' : statusInfo.tone} label={statusInfo.label} />
+              </View>
+              <Text numberOfLines={1} style={{ ...font(-2), color: colors.foregroundMuted }}>
+                {entry.targetDescription || entry.serverId}
+              </Text>
+            </View>
+          </Pressable>;
+        })}
+      </View>
+    ) : method === 'pairing' ? (
       <SettingsInput
         label="Pairing code"
         hint="Open Settings → System on your Host Mode machine and click Copy pairing code."
@@ -221,7 +377,7 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
       <SettingsInput label="Host bearer token"
         hint={urlMatchesSaved && state?.remoteTokenLast4
           ? `Leave blank to keep the saved token (••••${state.remoteTokenLast4}) for this URL.`
-          : isConnectedClient && draftUrl.trim() && !urlMatchesSaved
+          : isConnectedClient && !isPaseoHostConnected && draftUrl.trim() && !urlMatchesSaved
             ? 'URL changed — enter a fresh bearer token or paste a sw-pair:// pairing code for the new center.'
             : 'Reveal the bearer token under Settings → System on your Host Mode machine.'}
         initialValue="" secureTextEntry onChangeText={setDraftToken} disabled={busy} />
@@ -231,12 +387,6 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
           : 'Required for self-signed HTTPS Host Mode centers (auto-filled by sw-pair://). Leave blank for CA-trusted HTTPS endpoints.'}
         initialValue={draftCertSha256} onChangeText={setDraftCertSha256} disabled={busy} />
     </>}
-    <SettingsAction
-      label={manualFields ? 'Have a one-click pairing code?' : 'Prefer typing URL and token separately?'}
-      actionLabel={manualFields ? 'Use pairing code' : 'Manual URL & token'}
-      disabled={busy}
-      onPress={() => { setManualFields(m => !m); remote.setError(''); }}
-    />
     <SettingsRow
       label={isConnectedClient ? 'Update Host Mode connection' : 'Activate Client Mode'}
       hint={isConnectedClient ? undefined : 'Stops any local database on this host, hides the duplicate sidebar entry, and auto-pushes local sessions.'}
@@ -256,33 +406,42 @@ export function ClientConnectionSettings({ hostId, onConnected }: { hostId?: str
         : <SettingsBadge dot tone="warning" label="Offline" />)
       : <SettingsBadge dot tone="accent" label="Not paired yet" />;
 
+  const connectionDetailLine = state && isPaseoHostConnected
+    ? `Via Paseo host channel · ${state.remoteHostLabel || state.remoteServerId || state.remoteUrl}${state.remotePluginId ? ` · plugin ${state.remotePluginId}` : ''}`
+    : `${state?.remoteUrl ?? ''}${state?.remoteTokenLast4 ? ` · token ••••${state.remoteTokenLast4}` : ''}${state?.remoteCertPinned ? ' · TLS cert pinned' : ''}`;
+
   return <View style={{ gap: 16 }}>
     <SettingsSection
       title={isConnectedClient ? 'Host center connection' : 'Connect to a Host Mode center'}
       description={isConnectedClient
-        ? 'All Session Maps, Project Briefs, and board views on this host forward to your primary Host Mode center over HTTPS with zero duplicate database or token usage.'
-        : 'Paste the sw-pair:// code from your primary Host Mode machine to turn this machine into a lightweight Client Mode companion.'}
+        ? (isPaseoHostConnected
+          ? 'All Session Maps, Project Briefs, and board views on this host forward to your primary Host Mode center through Paseo’s paired host channel (Relay / E2EE supported) with zero duplicate database or token usage.'
+          : 'All Session Maps, Project Briefs, and board views on this host forward to your primary Host Mode center over HTTPS with zero duplicate database or token usage.')
+        : 'Pick an already-paired Paseo host (works over Paseo Relay, SSH, or LAN) or paste a sw-pair:// code to turn this machine into a lightweight Client Mode companion.'}
       trailing={badge}>
       {!state ? <SettingsRow label="Checking connection…" error={error || undefined} /> : <>
         {isConnectedClient && <>
           <SettingsRow
-            label={state.remoteConnected ? `Connected to ${state.remoteServerId || 'Host Mode center'}` : 'Host Mode center unreachable'}
-            hint={`${state.remoteUrl}${state.remoteTokenLast4 ? ` · token ••••${state.remoteTokenLast4}` : ''}${state.remoteCertPinned ? ' · TLS cert pinned' : ''}\n${collectionHint}`}
+            label={state.remoteConnected ? `Connected to ${state.remoteHostLabel || state.remoteServerId || 'Host Mode center'}` : 'Host Mode center unreachable'}
+            hint={`${connectionDetailLine}\n${collectionHint}`}
             error={error || state.remoteError || undefined}
           />
           {!!notice && <SettingsRow label={notice} />}
           <SettingsAction label="Verify Host Mode center" hint="Test authenticated RPC reachability."
             actionLabel={busy ? 'Testing…' : 'Test connection'} disabled={busy} onPress={() => void testConnection(false)} />
-          <SettingsAction label="Connection details" hint="Switch to a different Host Mode center or update the token."
+          <SettingsAction label="Connection details" hint="Switch to a different Host Mode center or connection method."
             actionLabel={editing ? 'Close' : 'Edit'} disabled={busy}
             onPress={() => {
               remote.clearMessages();
               if (!editing) {
                 setDraftPairing('');
-                setDraftUrl(state.remoteUrl);
+                setDraftUrl(isPaseoHostConnected ? '' : state.remoteUrl);
+                setDraftHostServerId(isPaseoHostConnected ? (state.remoteServerId ?? '') : '');
+                setDraftHostLabel(isPaseoHostConnected ? (state.remoteHostLabel ?? '') : '');
                 setDraftToken('');
                 setDraftCertSha256('');
-                setManualFields(false);
+                setMethod(isPaseoHostConnected ? 'paseo-host' : 'pairing');
+                setUserPickedMethod(true);
                 bumpForm(v => v + 1);
               }
               setEditing(open => !open);
@@ -351,15 +510,17 @@ export function ClientSyncSettings({ host, theme }: Pick<PluginSurfaceProps, 'ho
           : <SettingsBadge dot tone="muted" label="Syncing" />;
 
   const deviceLabel = host.label || host.id;
+  const targetLabel = formatRemoteTarget(state) || 'Host Mode center';
+  const viaPaseoHost = state?.remoteTransport === 'paseo-host';
   const syncHint = !state
     ? 'Checking sync status with your Host Mode center…'
     : !connected
-      ? `Waiting to reach ${state.remoteUrl || 'Host Mode center'}. Local sessions queue and push automatically once online.`
+      ? `Waiting to reach ${targetLabel}. Local sessions queue and push automatically once online.`
       : collectionMode === 'push'
-        ? `Auto-pushing sessions from this device to ${state.remoteUrl} over Bearer-authenticated HTTPS.`
+        ? `Auto-pushing sessions from this device to ${targetLabel} ${viaPaseoHost ? 'via Paseo’s paired host channel.' : 'over Bearer-authenticated HTTPS.'}`
         : collectionMode === 'collected_by_primary'
-          ? `Your Host Mode center (${state.remoteUrl}) already collects this device directly — no duplicate push needed.`
-          : `Negotiating automatic session sync with ${state.remoteUrl}…`;
+          ? `Your Host Mode center (${targetLabel}) already collects this device directly — no duplicate push needed.`
+          : `Negotiating automatic session sync with ${targetLabel}…`;
 
   const queueValue = queue.data && 'value' in queue.data ? queue.data.value : undefined;
   const selfRow = (queueValue?.progress?.byHost ?? []).find(
@@ -531,7 +692,7 @@ export function DatabaseSettings({ hostId }: { hostId?: string } = {}) {
     return <SettingsSection title="Database" trailing={badge}>
       <SettingsRow
         label="Managed on primary center"
-        hint={state.remoteUrl ? `No local SQLite database runs on this host. Reads and writes forward to ${state.remoteUrl}.` : 'No local SQLite database runs on this host.'}
+        hint={formatRemoteTarget(state) ? `No local SQLite database runs on this host. Reads and writes forward to ${formatRemoteTarget(state)}.` : 'No local SQLite database runs on this host.'}
         error={error || state.reason || undefined}
       />
       {!state.remoteConnected && <SettingsAction label="Check primary center connection" actionLabel="Retry" disabled={center.recover.isPending} onPress={() => recover('retry')} />}

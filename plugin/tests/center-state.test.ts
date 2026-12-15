@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { isStale } from '../client/base/data.ts';
 import {
-  BASE_QUERY_PREFIX, buildRemoteDraftPayload, canSubmitRemoteDraft, invalidateCenterQueries,
+  BASE_QUERY_PREFIX, buildRemoteDraftPayload, canSubmitRemoteDraft, formatRemoteTarget, invalidateCenterQueries,
   isLoopbackListen, providerCatalogSignature, providerProbeVersion, queryKeys, sameRemoteUrl, sanitizeRemoteCache,
   shouldCacheRemoteAction, type ModelProviderState, type RemoteCenterData,
 } from '../client/center-state.ts';
@@ -152,6 +152,8 @@ describe('remote cache write policy and secret sanitization', () => {
     expect(shouldCacheRemoteAction({ action: 'test', url: 'https://broken:7718', token: undefined })).toBe(false);
     expect(shouldCacheRemoteAction({ action: 'test', token: 'tok_only' })).toBe(false);
     expect(shouldCacheRemoteAction({ action: 'test', certSha256: 'a1'.repeat(32) })).toBe(false);
+    expect(shouldCacheRemoteAction({ action: 'test', transport: 'paseo-host', hostServerId: 'srv_relay' })).toBe(false);
+    expect(shouldCacheRemoteAction({ action: 'save', transport: 'paseo-host', hostServerId: 'srv_relay' })).toBe(true);
 
     // Secret-revealing actions must never persist plaintext secrets in React Query cache.
     expect(shouldCacheRemoteAction({ action: 'reveal_pairing' })).toBe(false);
@@ -191,6 +193,25 @@ describe('remote pairing draft helpers and listen classification', () => {
     expect(buildRemoteDraftPayload({
       manual: true, pairingCode: '', url: 'https://100.64.0.1:7718', token: '', certSha256: '   ',
     })).toEqual({ url: 'https://100.64.0.1:7718', token: undefined });
+
+    expect(buildRemoteDraftPayload({
+      method: 'paseo-host', hostServerId: '  srv_relay  ', hostLabel: '  Mac Mini  ', pairingCode: '', url: '', token: '',
+    })).toEqual({ transport: 'paseo-host', hostServerId: 'srv_relay', hostLabel: 'Mac Mini' });
+    expect(canSubmitRemoteDraft({
+      method: 'paseo-host', hostServerId: '', pairingCode: '', url: '', token: '', isConnectedClient: false,
+    })).toBe(false);
+    expect(canSubmitRemoteDraft({
+      method: 'paseo-host', hostServerId: 'srv_relay', pairingCode: '', url: '', token: '', isConnectedClient: false,
+    })).toBe(true);
+    expect(formatRemoteTarget({
+      remoteTransport: 'paseo-host', remoteHostLabel: 'Mac Mini', remoteServerId: 'srv_relay', remoteUrl: 'paseo://srv_relay',
+    })).toBe('Mac Mini (Paseo host)');
+    expect(formatRemoteTarget({
+      remoteTransport: 'paseo-host', remoteHostLabel: null, remoteServerId: 'srv_relay', remoteUrl: 'paseo://srv_relay',
+    })).toBe('Paseo host (srv_relay)');
+    expect(formatRemoteTarget({
+      remoteTransport: 'https', remoteUrl: 'https://100.64.0.1:7718',
+    })).toBe('https://100.64.0.1:7718');
   });
 
   it('validates submission requirements for fresh pairing vs updating an existing client connection', () => {

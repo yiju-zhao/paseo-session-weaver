@@ -19,10 +19,11 @@ import {
 import { writeFileAtomic } from './collector/state-store.ts';
 import { DatabaseProblem, openPluginDatabase, pluginConfig } from './database.ts';
 import {
-  clearRemoteCenter, detectPrimaryUrl, encodePairingCode, isLoopbackHostname, pingRemoteCenter,
-  readRemoteCenterState, resolveRemoteInput, tokenLast4, writeRemoteCenter,
-  type RemoteCenterSettings,
+  clearRemoteCenter, detectPrimaryUrl, encodePairingCode, isLoopbackHostname, isPaseoHostRemote, pingRemoteCenter,
+  readRemoteCenterState, remoteTargetLabel, remoteTargetUrl, resolveRemoteInput, sameRemoteSettings, tokenLast4,
+  writeRemoteCenter, type RemoteCenterSettings, type RemotePingResult, type RemoteTransportOptions,
 } from './remote-center.ts';
+import type { PaseoHostTransport } from './paseo-host-transport.ts';
 
 const LISTEN_ALL = '0.0.0.0';
 const LISTEN_LOOPBACK = '127.0.0.1';
@@ -43,6 +44,7 @@ export type LocalCenterHandle = {
 
 export type CenterRuntimeDeps = {
   paths: RuntimePaths;
+  daemonServerId?: string;
   webDir: string;
   log: (line: string) => void;
   upstream: AppOptions['upstream'];
@@ -56,10 +58,11 @@ export type CenterRuntimeDeps = {
   onBeforeStopLocal: () => Promise<(() => void) | void>;
   onModeChanged: () => void;
   onRefreshCollectors: () => void;
+  paseoHost?: PaseoHostTransport;
   startCenter?: typeof startCenter;
   openPluginDatabase?: typeof openPluginDatabase;
   loadPluginConfig?: typeof pluginConfig;
-  pingRemoteCenter?: typeof pingRemoteCenter;
+  pingRemoteCenter?: (remote: RemoteCenterSettings, transport?: typeof fetch | RemoteTransportOptions) => Promise<RemotePingResult>;
   now?: () => Date;
 };
 
@@ -141,7 +144,7 @@ export class CenterRuntime {
   /** Starts either remote health check (Client Mode) or local center boot (Host Mode). */
   start(): void {
     if (this.remote) {
-      this.deps.log(`using remote Session Weaver center at ${this.remote.url}`);
+      this.deps.log(`using remote Session Weaver center at ${remoteTargetLabel(this.remote)}`);
       void this.checkRemote(this.remote);
     } else if (this.legacyInsecureRemote) {
       this.deps.log(`blocked legacy plain-HTTP remote center at ${this.legacyInsecureRemote.url}; paste a fresh https:// sw-pair:// code`);
@@ -221,10 +224,14 @@ export class CenterRuntime {
   }
 
   private isCurrentRemote(target: RemoteCenterSettings): boolean {
-    return this.remote !== null
-      && this.remote.url === target.url
-      && this.remote.token === target.token
-      && (this.remote.certSha256 ?? undefined) === (target.certSha256 ?? undefined);
+    return sameRemoteSettings(this.remote, target);
+  }
+
+  private pingTarget(target: RemoteCenterSettings, ephemeral = false): Promise<RemotePingResult> {
+    if (this.deps.pingRemoteCenter) {
+      return this.deps.pingRemoteCenter(target, { paseoHost: this.deps.paseoHost, ephemeral });
+    }
+    return pingRemoteCenter(target, { paseoHost: this.deps.paseoHost, ephemeral });
   }
 
   async checkRemote(target: RemoteCenterSettings | null = this.remote): Promise<boolean> {
@@ -237,8 +244,7 @@ export class CenterRuntime {
       return false;
     }
     const epoch = this.remoteEpoch;
-    const ping = this.deps.pingRemoteCenter ?? pingRemoteCenter;
-    const result = await ping(target);
+    const result = await this.pingTarget(target, false);
     if (this.stopped || this.remoteEpoch !== epoch || !this.isCurrentRemote(target)) {
       return false;
     }
@@ -259,15 +265,19 @@ export class CenterRuntime {
     if (this.remote) {
       if (action === 'retry') await this.checkRemote(this.remote);
       if (this.remote) {
+        const remote = this.remote;
+        const hostRemote = isPaseoHostRemote(remote) ? remote : null;
         return {
           configPath: this.deps.paths.configPath,
           running: this.remoteConnected,
-          reason: this.remoteConnected ? '' : (this.remoteError || `Connecting to ${this.remote.url}…`),
+          reason: this.remoteConnected ? '' : (this.remoteError || `Connecting to ${remoteTargetLabel(remote)}…`),
           canStartFresh: false,
           mode: 'remote',
-          remoteUrl: this.remote.url,
+          remoteTransport: hostRemote ? 'paseo-host' : 'https',
+          remoteUrl: remoteTargetUrl(remote),
+          remoteHostLabel: hostRemote ? (hostRemote.label ?? null) : null,
           remoteConnected: this.remoteConnected,
-          remoteServerId: this.remoteServerId,
+          remoteServerId: this.remoteServerId ?? (hostRemote ? hostRemote.serverId : null),
         };
       }
     }
@@ -278,7 +288,9 @@ export class CenterRuntime {
         reason: this.legacyInsecureRemote.error,
         canStartFresh: false,
         mode: 'remote',
+        remoteTransport: 'https',
         remoteUrl: this.legacyInsecureRemote.url,
+        remoteHostLabel: null,
         remoteConnected: false,
         remoteServerId: null,
       };
@@ -293,6 +305,7 @@ export class CenterRuntime {
       canStartFresh: this.canStartFresh,
       mode: 'local',
       remoteUrl: '',
+      remoteHostLabel: null,
       remoteConnected: false,
       remoteServerId: null,
     };
@@ -305,7 +318,7 @@ export class CenterRuntime {
   }
 
   async configureRemote(input: RpcInput<typeof remoteCenterConfig>): Promise<RpcOutput<typeof remoteCenterConfig>> {
-    const { action, pairingCode, url, token, certSha256, allowNetwork } = input;
+    const { action, transport, hostServerId, hostLabel, pluginId, pairingCode, url, token, certSha256, allowNetwork } = input;
     switch (action) {
       case 'get':
         if (this.remote) await this.checkRemote(this.remote);
@@ -319,17 +332,20 @@ export class CenterRuntime {
         return this.remoteSnapshot('pairing');
       case 'test': {
         const candidate = resolveRemoteInput({
+          transport,
+          hostServerId,
+          hostLabel,
+          pluginId,
+          localServerId: this.deps.daemonServerId,
           pairingCode,
           url,
           token,
           certSha256,
-          fallbackUrl: this.remote?.url,
-          fallbackToken: this.remote?.token,
-          fallbackCertSha256: this.remote?.certSha256,
+          fallbackRemote: this.remote,
         });
         const epoch = this.remoteEpoch;
-        const ping = this.deps.pingRemoteCenter ?? pingRemoteCenter;
-        const res = await ping(candidate);
+        const isCurrent = this.isCurrentRemote(candidate);
+        const res = await this.pingTarget(candidate, !isCurrent);
         if (!this.stopped && this.remoteEpoch === epoch && this.isCurrentRemote(candidate)) {
           this.remoteConnected = res.ok;
           this.remoteServerId = res.ok ? res.serverId : null;
@@ -345,7 +361,9 @@ export class CenterRuntime {
       case 'set_network':
         return this.serializeTransition(() => this.applyNetworkListen(Boolean(allowNetwork)));
       case 'save':
-        return this.serializeTransition(() => this.switchToRemote({ pairingCode, url, token, certSha256 }));
+        return this.serializeTransition(() => this.switchToRemote({
+          transport, hostServerId, hostLabel, pluginId, pairingCode, url, token, certSha256,
+        }));
       case 'clear':
         return this.serializeTransition(() => this.switchToLocal());
     }
@@ -434,6 +452,7 @@ export class CenterRuntime {
   async stop(): Promise<void> {
     this.stopped = true;
     await this.transitionTail;
+    await this.deps.paseoHost?.releaseActive().catch(() => {});
     await this.stopLocalCenterOnly();
   }
 
@@ -454,16 +473,22 @@ export class CenterRuntime {
     const pairingCode = reveal === 'pairing' && suggestedLocalUrl && this.config?.userToken
       ? encodePairingCode(suggestedLocalUrl, this.config.userToken, localCertFingerprint ?? undefined)
       : undefined;
+    const remote = this.remote;
+    const isHost = remote ? isPaseoHostRemote(remote) : false;
+    const httpsRemote = remote && !isPaseoHostRemote(remote) ? remote : null;
     return {
       mode: this.isRemoteMode ? 'remote' : 'local',
-      remoteUrl: this.remote?.url ?? this.legacyInsecureRemote?.url ?? '',
-      hasRemoteToken: Boolean(this.remote?.token),
-      remoteTokenLast4: tokenLast4(this.remote?.token),
-      remoteCertPinned: Boolean(this.remote?.certSha256),
-      remoteConnected: this.remote ? this.remoteConnected : false,
-      remoteServerId: this.remote ? this.remoteServerId : null,
-      remoteError: this.remote ? this.remoteError : (this.legacyInsecureRemote?.error ?? ''),
-      remoteCollectionMode: this.remote ? this.deps.getRemoteCollectionMode() : undefined,
+      ...(remote ? { remoteTransport: isHost ? ('paseo-host' as const) : ('https' as const) } : {}),
+      remoteUrl: remote ? remoteTargetUrl(remote) : (this.legacyInsecureRemote?.url ?? ''),
+      remoteHostLabel: remote && isPaseoHostRemote(remote) ? (remote.label ?? null) : null,
+      remotePluginId: remote && isPaseoHostRemote(remote) ? (remote.pluginId ?? null) : null,
+      hasRemoteToken: Boolean(httpsRemote?.token),
+      remoteTokenLast4: tokenLast4(httpsRemote?.token),
+      remoteCertPinned: Boolean(httpsRemote?.certSha256),
+      remoteConnected: remote ? this.remoteConnected : false,
+      remoteServerId: remote ? (this.remoteServerId ?? (isPaseoHostRemote(remote) ? remote.serverId : null)) : null,
+      remoteError: remote ? this.remoteError : (this.legacyInsecureRemote?.error ?? ''),
+      remoteCollectionMode: remote ? this.deps.getRemoteCollectionMode() : undefined,
       localListen,
       localPort,
       localTokenLast4: tokenLast4(this.config?.userToken),
@@ -535,23 +560,38 @@ export class CenterRuntime {
     return this.remoteSnapshot('none');
   }
 
-  private async switchToRemote(input: { pairingCode?: string; url?: string; token?: string; certSha256?: string }): Promise<RpcOutput<typeof remoteCenterConfig>> {
+  private async switchToRemote(input: {
+    transport?: 'https' | 'paseo-host';
+    hostServerId?: string;
+    hostLabel?: string;
+    pluginId?: string;
+    pairingCode?: string;
+    url?: string;
+    token?: string;
+    certSha256?: string;
+  }): Promise<RpcOutput<typeof remoteCenterConfig>> {
     const candidate = resolveRemoteInput({
+      transport: input.transport,
+      hostServerId: input.hostServerId,
+      hostLabel: input.hostLabel,
+      pluginId: input.pluginId,
+      localServerId: this.deps.daemonServerId,
       pairingCode: input.pairingCode,
       url: input.url,
       token: input.token,
       certSha256: input.certSha256,
-      fallbackUrl: this.remote?.url,
-      fallbackToken: this.remote?.token,
-      fallbackCertSha256: this.remote?.certSha256,
+      fallbackRemote: this.remote,
     });
-    const ping = this.deps.pingRemoteCenter ?? pingRemoteCenter;
-    const res = await ping(candidate);
+    const res = await this.pingTarget(candidate, false);
     if (!res.ok) {
       this.remoteError = res.error;
       throw new Error(res.error);
     }
-    const saved = writeRemoteCenter(this.deps.paths.configPath, candidate);
+    const resolvedCandidate: RemoteCenterSettings = isPaseoHostRemote(candidate) && res.pluginId
+      ? { ...candidate, pluginId: res.pluginId }
+      : candidate;
+    const saved = writeRemoteCenter(this.deps.paths.configPath, resolvedCandidate);
+    await this.deps.paseoHost?.releaseActive(isPaseoHostRemote(saved) ? saved.serverId : undefined).catch(() => {});
     this.remoteEpoch += 1;
     this.remote = saved;
     this.legacyInsecureRemote = null;
@@ -560,7 +600,7 @@ export class CenterRuntime {
     this.remoteError = '';
     const release = await this.stopLocalServices();
     try {
-      this.deps.log(`switched to remote Session Weaver center at ${saved.url}`);
+      this.deps.log(`switched to remote Session Weaver center at ${remoteTargetLabel(saved)}`);
       this.deps.onModeChanged();
     } finally {
       release?.();
@@ -571,6 +611,7 @@ export class CenterRuntime {
 
   private async switchToLocal(): Promise<RpcOutput<typeof remoteCenterConfig>> {
     clearRemoteCenter(this.deps.paths.configPath);
+    await this.deps.paseoHost?.releaseActive().catch(() => {});
     this.remoteEpoch += 1;
     this.remote = null;
     this.legacyInsecureRemote = null;

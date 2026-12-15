@@ -5,12 +5,14 @@ import { dirname, join, resolve } from 'node:path';
 import { createPaseoClient } from '@getpaseo/client';
 import type { PluginServerContext } from '@getpaseo/plugin/server';
 
+import { IngestError } from '../../src/server/ingest-repo.ts';
 import pkg from '../package.json' with { type: 'json' };
 import { askSteward } from '../shared/models.ts';
 import { classifyInstall, onboardingAct, onboardingStatus } from '../shared/onboarding.ts';
 import { latestRelease } from '../shared/releases.ts';
 import {
-  catalogOverview, centerStatus, contextSkills, importProgress, remoteCenterConfig, settings, storageState,
+  catalogOverview, centerStatus, contextSkills, importProgress, remoteCenterConfig, remoteCenterPing,
+  remoteCollectorEnroll, remoteCollectorIngest, settings, storageState,
 } from '../shared/settings.ts';
 import { analysisAgents } from './analysis-agent.ts';
 import { registerBase } from './base.ts';
@@ -22,6 +24,7 @@ import { createContextJumpBridge, createContextLifecycleHandlers } from './conte
 import { listPaseoClaudeModels, listPaseoModels, registerModelHandlers } from './models.ts';
 import { OnboardingStore } from './onboarding.ts';
 import { createLocalPaseoToolsController } from './paseo-tools.ts';
+import { createPaseoHostTransport } from './paseo-host-transport.ts';
 import { readLatestRelease } from './releases.ts';
 import { createPluginRpcBridge } from './remote-center.ts';
 import { findPluginInstallDir, setPluginInstallDir } from './runtime-paths.ts';
@@ -81,7 +84,12 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
   const hadPriorDatabase = existsSync(join(dirname(cfg.configPath), 'database.json'))
     || existsSync(join(cfg.stateRoot, 'task-manager.db'));
 
-  const bridge = createPluginRpcBridge(server, () => runtime.remoteCenter);
+  const paseoHost = createPaseoHostTransport({
+    daemonUrl: cfg.daemonUrl,
+    localServerId: cfg.daemonServerId,
+  });
+
+  const bridge = createPluginRpcBridge(server, () => runtime.remoteCenter, { paseoHost });
 
   const collectors = new CollectorManager({
     daemonUrl: cfg.daemonUrl,
@@ -89,6 +97,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
     configPath: cfg.configPath,
     stateRoot: cfg.stateRoot,
     localClient: local,
+    paseoHost,
     getRemoteTarget: () => runtime.remoteCenter,
     checkRemote: (target) => runtime.checkRemote(target),
     getLocalCenter: () => runtime.waitForLocalCenter(),
@@ -111,6 +120,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
 
   const runtime = new CenterRuntime({
     paths: cfg,
+    daemonServerId: cfg.daemonServerId,
     webDir: checkoutWebDir(cfg.daemonHome),
     log,
     upstream,
@@ -122,6 +132,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
     mountExtra: (app, requireUser) =>
       bridge.mountHttp(app, requireUser, { serverId: cfg.daemonServerId, version: pkg.version }, collectorHandlers),
     getRemoteCollectionMode: () => collectors.remoteCollectionMode,
+    paseoHost,
     onBeforeStopLocal: async () => {
       const release = collectors.suspend();
       try {
@@ -243,6 +254,46 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
   server.handle(storageState, (input) => runtime.storageUsage(input));
   server.handle(centerStatus, (input) => runtime.status(input));
   server.handle(remoteCenterConfig, (input) => runtime.configureRemote(input));
+  server.handle(remoteCenterPing, async () => {
+    if (runtime.isRemoteMode) {
+      return { ok: false as const, error: 'Target Paseo host is in Client Mode, not Host Mode.' };
+    }
+    const localCenter = await runtime.waitForLocalCenter();
+    if (!localCenter) {
+      const status = await runtime.status({});
+      return { ok: false as const, error: status.reason || 'Host Mode center is not ready yet.' };
+    }
+    return { ok: true as const, serverId: cfg.daemonServerId, version: pkg.version };
+  });
+  server.handle(remoteCollectorEnroll, async (input) => {
+    if (runtime.isRemoteMode) {
+      throw new Error('Target Paseo host is in Client Mode, not Host Mode.');
+    }
+    await runtime.waitForLocalCenter();
+    return collectorHandlers.enroll(input);
+  });
+  server.handle(remoteCollectorIngest, async ({ op, serverId, label, payload }) => {
+    if (runtime.isRemoteMode) {
+      return { ok: false as const, status: 503, code: 'remote_mode', message: 'Target Paseo host is in Client Mode, not Host Mode.' };
+    }
+    try {
+      await runtime.waitForLocalCenter();
+      const result = await collectorHandlers.ingest(op, { serverId, label, payload });
+      return { ok: true as const, result };
+    } catch (err) {
+      if (err instanceof IngestError) {
+        return {
+          ok: false as const,
+          status: err.status,
+          code: err.code,
+          message: err.message,
+          ...(err.checkpoint ? { checkpoint: err.checkpoint } : {}),
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false as const, status: 500, code: 'internal_error', message };
+    }
+  });
   server.handle(importProgress, () => collectors.importProgress(runtime.currentDb()));
   server.handle(contextSkills, ({ action }) =>
     action === 'install' ? installBundledSkills() : getBundledSkillsStatus(),
@@ -281,7 +332,11 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
       try {
         await runtime.stop();
       } finally {
-        await local.close();
+        try {
+          await paseoHost.close();
+        } finally {
+          await local.close();
+        }
       }
     }
   };

@@ -21,13 +21,66 @@ import {
 } from '../../src/shared/ingest-v2.ts';
 import { FatalError, RefusedError, RetryableError, type CenterClient } from './collector/client.ts';
 import { writeFileAtomic } from './collector/state-store.ts';
+import type { PaseoHostTransport } from './paseo-host-transport.ts';
 
-export type RemoteCenterSettings = {
+export type HttpsRemoteCenterSettings = {
+  transport?: 'https';
   url: string;
   token: string;
   /** Optional pinned SHA-256 hex digest of the primary center's self-signed TLS certificate. */
   certSha256?: string;
 };
+
+export type PaseoHostRemoteCenterSettings = {
+  transport: 'paseo-host';
+  serverId: string;
+  /** Friendly host label captured from Paseo's host directory for display. */
+  label?: string;
+  /** Resolved Session Weaver plugin ID installed on the primary Paseo host. */
+  pluginId?: string;
+};
+
+export type RemoteCenterSettings = HttpsRemoteCenterSettings | PaseoHostRemoteCenterSettings;
+
+export function isPaseoHostRemote(remote: RemoteCenterSettings): remote is PaseoHostRemoteCenterSettings {
+  return remote.transport === 'paseo-host';
+}
+
+/** Stable identifier string representing a remote target (`https://...` or `paseo://<serverId>`). */
+export function remoteTargetUrl(remote: RemoteCenterSettings): string {
+  return isPaseoHostRemote(remote) ? `paseo://${remote.serverId}` : remote.url;
+}
+
+/** Human-friendly label for logs and UI notices. */
+export function remoteTargetLabel(remote: RemoteCenterSettings): string {
+  if (isPaseoHostRemote(remote)) {
+    return remote.label ? `${remote.label} (Paseo host)` : `paseo://${remote.serverId}`;
+  }
+  return remote.url;
+}
+
+export function sameRemoteSettings(a: RemoteCenterSettings | null, b: RemoteCenterSettings | null): boolean {
+  if (!a || !b) return a === b;
+  if (isPaseoHostRemote(a) && isPaseoHostRemote(b)) {
+    return a.serverId === b.serverId && (a.pluginId ?? undefined) === (b.pluginId ?? undefined);
+  }
+  if (!isPaseoHostRemote(a) && !isPaseoHostRemote(b)) {
+    return a.url === b.url && a.token === b.token && (a.certSha256 ?? undefined) === (b.certSha256 ?? undefined);
+  }
+  return false;
+}
+
+export type RemoteTransportOptions = {
+  fetcher?: typeof fetch;
+  paseoHost?: PaseoHostTransport;
+  ephemeral?: boolean;
+};
+
+function unpackTransportOptions(arg?: typeof fetch | RemoteTransportOptions): RemoteTransportOptions {
+  if (!arg) return {};
+  if (typeof arg === 'function') return { fetcher: arg };
+  return arg;
+}
 
 export type RemoteCenterDiskState =
   | { status: 'none' }
@@ -35,14 +88,24 @@ export type RemoteCenterDiskState =
   | { status: 'insecure_legacy'; url: string; error: string };
 
 export type RemotePingResult =
-  | { ok: true; serverId: string; version: string }
+  | { ok: true; serverId: string; version: string; pluginId?: string }
   | { ok: false; error: string };
 
-const RemoteFileSchema = z.object({
+const HttpsRemoteFileSchema = z.object({
+  transport: z.literal('https').optional(),
   url: z.string().min(1),
   token: z.string().min(1),
   certSha256: z.string().min(1).optional(),
 });
+
+const PaseoHostRemoteFileSchema = z.object({
+  transport: z.literal('paseo-host'),
+  serverId: z.string().min(1),
+  label: z.string().min(1).optional(),
+  pluginId: z.string().min(1).optional(),
+});
+
+const RemoteFileSchema = z.union([PaseoHostRemoteFileSchema, HttpsRemoteFileSchema]);
 
 const InvokeRequestSchema = z.object({
   method: z.string().min(1).max(120),
@@ -134,6 +197,18 @@ export function normalizeRemoteUrl(raw: string): string {
 }
 
 function normalizeRemoteSettings(value: RemoteCenterSettings): RemoteCenterSettings {
+  if (isPaseoHostRemote(value)) {
+    const serverId = value.serverId.trim();
+    if (!serverId) throw new Error('Select a paired Paseo host.');
+    const label = value.label?.trim() || undefined;
+    const pluginId = value.pluginId?.trim() || undefined;
+    return {
+      transport: 'paseo-host',
+      serverId,
+      ...(label ? { label } : {}),
+      ...(pluginId ? { pluginId } : {}),
+    };
+  }
   const url = normalizeRemoteUrl(value.url);
   const token = value.token.trim();
   const certSha256 = normalizeCertFingerprint(value.certSha256);
@@ -143,7 +218,7 @@ function normalizeRemoteSettings(value: RemoteCenterSettings): RemoteCenterSetti
   return certSha256 ? { url, token, certSha256 } : { url, token };
 }
 
-/** Reads `remote-center.json` and distinguishes missing, valid HTTPS/loopback, and legacy plaintext HTTP configs. */
+/** Reads `remote-center.json` and distinguishes missing, valid HTTPS/loopback/Paseo-host, and legacy plaintext HTTP configs. */
 export function readRemoteCenterState(configPath: string): RemoteCenterDiskState {
   const path = remoteConfigPath(configPath);
   if (!existsSync(path)) return { status: 'none' };
@@ -155,10 +230,10 @@ export function readRemoteCenterState(configPath: string): RemoteCenterDiskState
   }
   try {
     const settings = normalizeRemoteSettings(parsed);
-    if (!settings.token) return { status: 'none' };
+    if (!isPaseoHostRemote(settings) && !settings.token) return { status: 'none' };
     return { status: 'valid', settings };
   } catch (err) {
-    const rawUrl = parsed.url.trim();
+    const rawUrl = 'url' in parsed ? parsed.url.trim() : '';
     if (/^http:\/\//i.test(rawUrl)) {
       return {
         status: 'insecure_legacy',
@@ -181,7 +256,9 @@ export function readRemoteCenter(configPath: string): RemoteCenterSettings | nul
 
 export function writeRemoteCenter(configPath: string, value: RemoteCenterSettings): RemoteCenterSettings {
   const normalized = normalizeRemoteSettings(value);
-  if (!normalized.token) throw new Error('Enter the user token from the primary center.');
+  if (!isPaseoHostRemote(normalized) && !normalized.token) {
+    throw new Error('Enter the user token from the primary center.');
+  }
   const path = remoteConfigPath(configPath);
   writeFileAtomic(path, JSON.stringify(normalized, null, 2) + '\n');
   try { chmodSync(path, 0o600); } catch { /* ignore on platforms without POSIX mode bits */ }
@@ -238,7 +315,7 @@ export function detectPrimaryUrl(port: number, listen: string | null | undefined
 }
 
 export function encodePairingCode(url: string, token: string, certSha256?: string): string {
-  const normalized = normalizeRemoteSettings({ url, token, certSha256 });
+  const normalized = normalizeRemoteSettings({ url, token, certSha256 }) as HttpsRemoteCenterSettings;
   if (!normalized.token) throw new Error('Primary center token is not ready yet.');
   const payloadObj = normalized.certSha256
     ? { u: normalized.url, t: normalized.token, fp: normalized.certSha256 }
@@ -247,7 +324,7 @@ export function encodePairingCode(url: string, token: string, certSha256?: strin
   return PAIRING_PREFIX + payload;
 }
 
-export function parsePairingCode(raw: string): RemoteCenterSettings {
+export function parsePairingCode(raw: string): HttpsRemoteCenterSettings {
   const trimmed = raw.trim();
   if (!trimmed.startsWith(PAIRING_PREFIX)) {
     throw new Error('Pairing code must start with sw-pair://.');
@@ -269,28 +346,71 @@ export function parsePairingCode(raw: string): RemoteCenterSettings {
     url: checked.data.u,
     token,
     certSha256: checked.data.fp,
-  });
+  }) as HttpsRemoteCenterSettings;
 }
 
 export function resolveRemoteInput(input: {
+  transport?: 'https' | 'paseo-host';
+  hostServerId?: string;
+  hostLabel?: string;
+  pluginId?: string;
+  localServerId?: string;
   pairingCode?: string;
   url?: string;
   token?: string;
   certSha256?: string;
+  fallbackRemote?: RemoteCenterSettings | null;
   fallbackUrl?: string;
   fallbackToken?: string;
   fallbackCertSha256?: string;
 }): RemoteCenterSettings {
   const code = input.pairingCode?.trim();
   if (code) return parsePairingCode(code);
-  const savedUrl = input.fallbackUrl?.trim() ? normalizeRemoteUrl(input.fallbackUrl) : undefined;
+
+  const fallbackHost = input.fallbackRemote && isPaseoHostRemote(input.fallbackRemote)
+    ? input.fallbackRemote
+    : undefined;
+  const fallbackHttps = input.fallbackRemote && !isPaseoHostRemote(input.fallbackRemote)
+    ? input.fallbackRemote
+    : undefined;
+
+  const explicitHostId = input.hostServerId?.trim();
+  const hasHttpsFields = Boolean(input.url?.trim() || input.token?.trim() || input.certSha256?.trim());
+  const wantsPaseoHost = input.transport === 'paseo-host'
+    || Boolean(explicitHostId)
+    || (input.transport === undefined && !hasHttpsFields && Boolean(fallbackHost));
+
+  if (wantsPaseoHost) {
+    const serverId = explicitHostId || fallbackHost?.serverId || '';
+    if (!serverId) {
+      throw new Error('Select a paired Paseo host to connect in Client Mode.');
+    }
+    if (input.localServerId && serverId === input.localServerId) {
+      throw new Error('Cannot connect a host to itself in Client Mode.');
+    }
+    const sameSavedHost = fallbackHost !== undefined && fallbackHost.serverId === serverId;
+    const label = input.hostLabel?.trim() || (sameSavedHost ? fallbackHost.label : undefined);
+    const pluginId = input.pluginId?.trim() || (sameSavedHost ? fallbackHost.pluginId : undefined);
+    return normalizeRemoteSettings({
+      transport: 'paseo-host',
+      serverId,
+      ...(label ? { label } : {}),
+      ...(pluginId ? { pluginId } : {}),
+    });
+  }
+
+  const rawFallbackUrl = input.fallbackUrl ?? fallbackHttps?.url;
+  const rawFallbackToken = input.fallbackToken ?? fallbackHttps?.token;
+  const rawFallbackCert = input.fallbackCertSha256 ?? fallbackHttps?.certSha256;
+
+  const savedUrl = rawFallbackUrl?.trim() ? normalizeRemoteUrl(rawFallbackUrl) : undefined;
   const url = normalizeRemoteUrl(input.url ?? savedUrl ?? '');
   const explicitToken = input.token?.trim() ?? '';
   const explicitFp = normalizeCertFingerprint(input.certSha256);
   // Never leak a saved bearer token or certificate pin to a different remote center URL.
   const sameSavedCenter = savedUrl !== undefined && url === savedUrl;
-  const token = explicitToken || (sameSavedCenter ? (input.fallbackToken?.trim() ?? '') : '');
-  const certSha256 = explicitFp ?? (sameSavedCenter ? normalizeCertFingerprint(input.fallbackCertSha256) : undefined);
+  const token = explicitToken || (sameSavedCenter ? (rawFallbackToken?.trim() ?? '') : '');
+  const certSha256 = explicitFp ?? (sameSavedCenter ? normalizeCertFingerprint(rawFallbackCert) : undefined);
   if (!token) {
     if (savedUrl && !sameSavedCenter) {
       throw new Error('Remote center URL changed. Enter a fresh bearer token or paste a sw-pair:// pairing code for the new center.');
@@ -484,11 +604,11 @@ export function createPinnedHttpsFetcher(certSha256: string): typeof fetch {
   }) as typeof fetch;
 }
 
-function resolveRemoteTransport(remote: RemoteCenterSettings, explicitFetcher?: typeof fetch): {
-  remote: RemoteCenterSettings;
+function resolveRemoteTransport(remote: HttpsRemoteCenterSettings, explicitFetcher?: typeof fetch): {
+  remote: HttpsRemoteCenterSettings;
   fetcher: typeof fetch;
 } {
-  const validated = normalizeRemoteSettings(remote);
+  const validated = normalizeRemoteSettings(remote) as HttpsRemoteCenterSettings;
   if (explicitFetcher) return { remote: validated, fetcher: explicitFetcher };
   if (validated.certSha256) {
     return { remote: validated, fetcher: createPinnedHttpsFetcher(validated.certSha256) };
@@ -499,9 +619,16 @@ function resolveRemoteTransport(remote: RemoteCenterSettings, explicitFetcher?: 
 export async function enrollRemoteCollector(
   remote: RemoteCenterSettings,
   identity: { serverId: string; label: string },
-  explicitFetcher?: typeof fetch,
+  transport?: typeof fetch | RemoteTransportOptions,
 ): Promise<RemoteCollectorEnrollResponse> {
-  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+  const opts = unpackTransportOptions(transport);
+  if (isPaseoHostRemote(remote)) {
+    if (!opts.paseoHost) {
+      throw new Error('Paseo host transport is not configured for collector enrollment.');
+    }
+    return opts.paseoHost.enrollCollector(remote, identity);
+  }
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, opts.fetcher);
   const response = await fetcher(`${target.url}/plugin-rpc/collector/enroll`, {
     method: 'POST',
     headers: {
@@ -523,13 +650,20 @@ export async function enrollRemoteCollector(
   return { mode: 'push', sourceId: body.sourceId, serverId: body.serverId, machine: body.machine };
 }
 
-/** CenterClient that pushes a secondary host's own Paseo sessions to the primary center over Bearer-authenticated HTTPS. */
+/** CenterClient that pushes a secondary host's own Paseo sessions to the primary center over HTTPS or a paired Paseo host channel. */
 export function createRemoteCollectorClient(
   remote: RemoteCenterSettings,
   identity: { serverId: string; label: string },
-  explicitFetcher?: typeof fetch,
+  transport?: typeof fetch | RemoteTransportOptions,
 ): CenterClient {
-  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+  const opts = unpackTransportOptions(transport);
+  if (isPaseoHostRemote(remote)) {
+    if (!opts.paseoHost) {
+      throw new Error('Paseo host transport is not configured for collector ingest.');
+    }
+    return opts.paseoHost.createCollectorClient(remote, identity);
+  }
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, opts.fetcher);
   async function call<T>(op: RemoteCollectorOp, schema: z.ZodType<T>, payload: unknown): Promise<T> {
     const what = `POST /plugin-rpc/collector/${op}`;
     let res: Response;
@@ -580,10 +714,17 @@ export function createRemoteCollectorClient(
 
 export async function pingRemoteCenter(
   remote: RemoteCenterSettings,
-  explicitFetcher?: typeof fetch,
+  transport?: typeof fetch | RemoteTransportOptions,
 ): Promise<RemotePingResult> {
+  const opts = unpackTransportOptions(transport);
+  if (isPaseoHostRemote(remote)) {
+    if (!opts.paseoHost) {
+      return { ok: false, error: 'Paseo host transport is not available on this daemon.' };
+    }
+    return opts.paseoHost.ping(remote, { ephemeral: opts.ephemeral });
+  }
   try {
-    const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+    const { remote: target, fetcher } = resolveRemoteTransport(remote, opts.fetcher);
     const response = await fetcher(`${target.url}/plugin-rpc/ping`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${target.token}` },
@@ -610,9 +751,16 @@ export async function invokeRemoteRpc(
   remote: RemoteCenterSettings,
   method: string,
   input: unknown,
-  explicitFetcher?: typeof fetch,
+  transport?: typeof fetch | RemoteTransportOptions,
 ): Promise<unknown> {
-  const { remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher);
+  const opts = unpackTransportOptions(transport);
+  if (isPaseoHostRemote(remote)) {
+    if (!opts.paseoHost) {
+      throw new Error('Paseo host transport is not available on this daemon.');
+    }
+    return opts.paseoHost.invoke(remote, method, input);
+  }
+  const { remote: target, fetcher } = resolveRemoteTransport(remote, opts.fetcher);
   const response = await fetcher(`${target.url}/plugin-rpc/invoke`, {
     method: 'POST',
     headers: {
@@ -632,17 +780,23 @@ export async function invokeRemoteRpc(
   return payload.result;
 }
 
-/** Subscribes to a remote center's authenticated SSE stream and forwards events into a Paseo plugin subscription. */
+/** Subscribes to a remote center's event stream (SSE over HTTPS or native Paseo plugin subscription) and forwards events. */
 export async function subscribeRemoteEvents(
   remote: RemoteCenterSettings,
   method: string,
   context: Pick<PluginSubscriptionContext, 'push' | 'signal'>,
-  explicitFetcher?: typeof fetch,
+  transport?: typeof fetch | RemoteTransportOptions,
+  input: unknown = {},
 ): Promise<void> {
-  let target: RemoteCenterSettings;
+  const opts = unpackTransportOptions(transport);
+  if (isPaseoHostRemote(remote)) {
+    if (!opts.paseoHost) return;
+    return opts.paseoHost.subscribe(remote, method, input, context);
+  }
+  let target: HttpsRemoteCenterSettings;
   let fetcher: typeof fetch;
   try {
-    ({ remote: target, fetcher } = resolveRemoteTransport(remote, explicitFetcher));
+    ({ remote: target, fetcher } = resolveRemoteTransport(remote, opts.fetcher));
   } catch {
     return;
   }
@@ -724,6 +878,7 @@ export function supportsReasonFallback(output: PluginRpcContract['output']): boo
 
 export type PluginRpcBridgeOptions = {
   fetcher?: typeof fetch;
+  paseoHost?: PaseoHostTransport;
   /**
    * Optional explicit set of RPC method names that return `{ reason: string }` when the remote center is unreachable.
    * When omitted, each RPC contract's output schema is checked once at registration time via `supportsReasonFallback`.
@@ -757,7 +912,10 @@ export function createPluginRpcBridge(
   getRemote: () => RemoteCenterSettings | null,
   options: PluginRpcBridgeOptions = {},
 ): PluginRpcBridge {
-  const explicitFetcher = options.fetcher;
+  const transportOpts: RemoteTransportOptions = {
+    fetcher: options.fetcher,
+    paseoHost: options.paseoHost,
+  };
   const inferReasonFallback = options.reasonFallbackRpcs === undefined;
   const fallbackRpcs = new Set<string>(options.reasonFallbackRpcs);
   const rpcHandlers = new Map<string, LocalRpcHandler>();
@@ -783,7 +941,7 @@ export function createPluginRpcBridge(
             const legContext: PluginSubscriptionContext = { ...context, signal: leg.signal };
             const remote = getRemote();
             if (remote) {
-              void subscribeRemoteEvents(remote, contract.name, legContext, explicitFetcher);
+              void subscribeRemoteEvents(remote, contract.name, legContext, transportOpts, input);
             } else {
               void Promise.resolve(subHandler(input, legContext)).catch(() => {});
             }
@@ -814,11 +972,11 @@ export function createPluginRpcBridge(
         const remote = getRemote();
         if (!remote) return rpcHandler(input, context);
         try {
-          return await invokeRemoteRpc(remote, contract.name, input, explicitFetcher);
+          return await invokeRemoteRpc(remote, contract.name, input, transportOpts);
         } catch (err) {
           if (hasReasonFallback) {
             const message = err instanceof Error ? err.message : String(err);
-            return { reason: `Remote center (${remote.url}): ${message}` };
+            return { reason: `Remote center (${remoteTargetLabel(remote)}): ${message}` };
           }
           throw err;
         }

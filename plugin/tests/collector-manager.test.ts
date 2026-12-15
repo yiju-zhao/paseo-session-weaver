@@ -824,4 +824,54 @@ describe('CollectorManager worker lifecycle, rollback, and reconciliation', () =
     ]);
     await manager.stop();
   });
+
+  it('enrolls and pushes local sessions through PaseoHostTransport when Client Mode uses a paired Paseo host', async () => {
+    const dir = makeDir();
+    const center = startCenter();
+    centers.push(center);
+    const { createCollector } = fakeWorkerFactory();
+    const laptopSource: PaseoSource = { sourceId: 'paseo-laptop', serverId: 'srv_laptop', machine: 'Laptop' };
+    const enrollCollector = vi.fn(async () => ({ mode: 'push' as const, ...laptopSource }));
+    const createCollectorClient = vi.fn(() => inProcessClient(center.db, laptopSource));
+
+    const manager = new CollectorManager({
+      daemonUrl: 'ws://127.0.0.1:6767/ws',
+      daemonServerId: 'srv_laptop',
+      configPath: join(dir, 'config.json'),
+      stateRoot: join(dir, 'state'),
+      localClient: STUB_CLIENT,
+      paseoHost: {
+        ping: vi.fn(),
+        invoke: vi.fn(),
+        subscribe: vi.fn(),
+        enrollCollector,
+        createCollectorClient,
+        releaseActive: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      },
+      getRemoteTarget: () => ({ transport: 'paseo-host', serverId: 'srv_relay_primary', label: 'Relay Primary', pluginId: 'task-manager' }),
+      checkRemote: async () => true,
+      getLocalCenter: async () => null,
+      afterBatch: () => {},
+      log: () => {},
+      openSource: async () => ({ sdk: new FakePaseo() }),
+      optionalFileCounter: () => async () => 0,
+      createCollector,
+      listHosts: async () => ({ self: { serverId: 'srv_laptop', label: 'Laptop' }, hosts: [] }),
+    });
+    managers.push(manager);
+
+    await manager.reconcile();
+    expect(manager.remoteCollectionMode).toBe('push');
+    expect(enrollCollector).toHaveBeenCalledWith(
+      { transport: 'paseo-host', serverId: 'srv_relay_primary', label: 'Relay Primary', pluginId: 'task-manager' },
+      { serverId: 'srv_laptop', label: 'Laptop' },
+    );
+    expect(createCollectorClient).toHaveBeenCalledWith(
+      { transport: 'paseo-host', serverId: 'srv_relay_primary', label: 'Relay Primary', pluginId: 'task-manager' },
+      { serverId: 'srv_laptop', label: 'Laptop' },
+    );
+    expect(manager.activeWorkerIds()).toEqual(['srv_laptop']);
+    await manager.stop();
+  });
 });

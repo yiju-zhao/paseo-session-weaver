@@ -76,6 +76,12 @@ const ZH_MESSAGES = {
   // Pair step
   pairCodeLabel: '配对码（sw-pair://）',
   pairCodePlaceholder: '粘贴 Host Mode 主机生成的 sw-pair:// 配对码',
+  pairHostTab: '已配对 Paseo 主机',
+  pairCodeTab: 'sw-pair:// 配对码',
+  pairManualTab: '手动 HTTPS',
+  pairHostLabel: '选择已配对的 Host Mode 主机',
+  pairHostHint: '直接复用 Paseo 主机通道（原生支持 Paseo Relay E2EE、SSH 与局域网），主中心无需暴露 7718 端口。',
+  pairHostEmpty: '当前 Paseo Daemon 还没有已配对的远程主机。请先在 Paseo 主机设置中配对 Host Mode 服务器，或切换至 sw-pair:// 配对码。',
   pairManualToggle: '改为手动填写 URL 和 Token',
   pairCodeToggle: '使用一键配对码',
   pairUrlLabel: '主中心 HTTPS URL',
@@ -86,7 +92,7 @@ const ZH_MESSAGES = {
   pairConnect: '连接并启用 Client Mode',
   pairConnected: '已连接到主中心 {{target}}',
   pairConnectedHint: '重复侧栏已自动隐藏，本机会话将自动同步到主中心。',
-  pairNeedHostHint: '还没有配对码？在主中心机器打开 Settings → System 开启「Accept client hosts」并复制配对码。',
+  pairNeedHostHint: '已通过 Paseo Relay/SSH 配对的主机可直接点选接入；否则在主中心打开 Settings → System 开启「Accept client hosts」并复制配对码。',
 
   // Models step
   modelsLoading: '正在读取模型与服务商状态…',
@@ -258,6 +264,12 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
   // Pair step
   pairCodeLabel: 'Pairing code (sw-pair://)',
   pairCodePlaceholder: 'Paste the sw-pair:// code from your Host Mode machine',
+  pairHostTab: 'Paired Paseo host',
+  pairCodeTab: 'sw-pair:// code',
+  pairManualTab: 'Manual HTTPS',
+  pairHostLabel: 'Select a paired Host Mode server',
+  pairHostHint: 'Reuses your existing Paseo host connection (supports Paseo Relay E2EE, SSH, and LAN) with no extra HTTPS port or token needed.',
+  pairHostEmpty: 'No paired remote Paseo hosts found on this daemon yet. Pair your Host Mode server in Paseo Host Settings first, or switch to sw-pair://.',
   pairManualToggle: 'Enter URL and token manually instead',
   pairCodeToggle: 'Use one-click pairing code',
   pairUrlLabel: 'Host center HTTPS URL',
@@ -268,7 +280,7 @@ const EN_MESSAGES: Record<keyof typeof ZH_MESSAGES, string> = {
   pairConnect: 'Connect Client Mode',
   pairConnected: 'Connected to {{target}}',
   pairConnectedHint: 'Duplicate sidebar auto-hidden; this host’s sessions sync automatically.',
-  pairNeedHostHint: 'Need a code? On your Host Mode machine, open Settings → System, enable Accept client hosts, and click Copy pairing code.',
+  pairNeedHostHint: 'Already paired your Host Mode server in Paseo (including over Relay)? Select it directly above — or copy a sw-pair:// code from Settings → System on your Host Mode machine.',
 
   // Models step
   modelsLoading: 'Loading providers and models…',

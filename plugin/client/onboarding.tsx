@@ -16,9 +16,9 @@ import {
 import { settings } from '../shared/settings.ts';
 import type { SettingsCategory } from '../shared/settings-nav.ts';
 import {
-  buildRemoteDraftPayload, canSubmitRemoteDraft, queryKeys,
+  buildRemoteDraftPayload, canSubmitRemoteDraft, formatRemoteTarget, queryKeys,
   useCenterStatus, useHostDirectory, useModelProviders, usePaseoTools, useRemoteConnection,
-  type ModelCatalogEntry, type ModelChange, type ModelProviderState, type PaseoToolsData,
+  type ModelCatalogEntry, type ModelChange, type ModelProviderState, type PaseoToolsData, type RemoteConnectMethod,
 } from './center-state.ts';
 import { useGuideT } from './guide.tsx';
 import { setupCoordinator, useOnboarding, useSetupLauncher, useSetupState } from './setup-coordinator.ts';
@@ -432,29 +432,61 @@ function SourcesStep({ colors, compact, hostId }: { colors: Colors; compact: boo
 function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolean; hostId: string }): ReactElement {
   const t = useGuideT();
   const remote = useRemoteConnection({ hostId });
-  const [manual, setManual] = useState(false);
+  const { directory, failed: directoryFailed } = useHostDirectory({ hostId, pollMs: WIZARD_HOST_POLL_MS });
+  const pairedHosts = (directory?.hosts ?? []).filter((entry): entry is typeof entry & { serverId: string } => Boolean(entry.serverId));
+  const [method, setMethod] = useState<RemoteConnectMethod>('paseo-host');
+  const [userPickedMethod, setUserPickedMethod] = useState(false);
+  const [hostServerId, setHostServerId] = useState('');
+  const [hostLabel, setHostLabel] = useState('');
   const [pairingCode, setPairingCode] = useState('');
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
   const [certSha256, setCertSha256] = useState('');
 
   const { state, busy, error, notice } = remote;
-  const seededUrl = useRef(false);
+  const seeded = useRef(false);
   useEffect(() => {
-    if (state && !seededUrl.current) {
-      seededUrl.current = true;
-      setUrl(state.remoteUrl);
+    if (state && !seeded.current) {
+      seeded.current = true;
+      if (state.remoteTransport === 'paseo-host') {
+        setMethod('paseo-host');
+        setHostServerId(state.remoteServerId ?? '');
+        setHostLabel(state.remoteHostLabel ?? '');
+      } else if (state.mode === 'remote') {
+        setMethod('pairing');
+        setUrl(state.remoteUrl);
+      }
     }
   }, [state]);
 
+  useEffect(() => {
+    if (userPickedMethod || state?.mode === 'remote' || !directory) return;
+    if (pairedHosts.length > 0) {
+      setMethod('paseo-host');
+      if (!hostServerId) {
+        const preferred = pairedHosts.find((h) => h.status === 'online') ?? pairedHosts[0];
+        if (preferred) {
+          setHostServerId(preferred.serverId);
+          setHostLabel(preferred.label ?? preferred.serverId);
+        }
+      }
+    } else {
+      setMethod('pairing');
+    }
+  }, [userPickedMethod, state?.mode, directory, pairedHosts.length, hostServerId]);
+
   const connected = state?.mode === 'remote' && state.remoteConnected;
-  const draft = { manual, pairingCode, url, token, certSha256 };
-  const canSubmit = canSubmitRemoteDraft({ ...draft, isConnectedClient: state?.mode === 'remote', savedRemoteUrl: state?.remoteUrl });
+  const draft = { method, hostServerId, hostLabel, pairingCode, url, token, certSha256 };
+  const canSubmit = canSubmitRemoteDraft({
+    ...draft,
+    isConnectedClient: state?.mode === 'remote' && state.remoteTransport !== 'paseo-host',
+    savedRemoteUrl: state?.remoteUrl,
+  });
 
   async function runTest() {
     const next = await remote.test(buildRemoteDraftPayload(draft));
     if (next?.remoteConnected) {
-      remote.setNotice(t('pairConnected', { target: next.remoteServerId ?? next.remoteUrl }));
+      remote.setNotice(t('pairConnected', { target: next.remoteServerId ?? formatRemoteTarget(next) }));
     }
   }
 
@@ -464,7 +496,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
     setPairingCode('');
     setToken('');
     setCertSha256('');
-    remote.setNotice(t('pairConnected', { target: next.remoteUrl }));
+    remote.setNotice(t('pairConnected', { target: formatRemoteTarget(next) || next.remoteUrl }));
   }
 
   const inputStyle = {
@@ -477,6 +509,12 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
     paddingHorizontal: 10,
     fontSize: 13,
   };
+
+  const tabs: ReadonlyArray<{ id: RemoteConnectMethod; label: string }> = [
+    { id: 'paseo-host', label: t('pairHostTab') },
+    { id: 'pairing', label: t('pairCodeTab') },
+    { id: 'manual', label: t('pairManualTab') },
+  ];
 
   return <View style={{ gap: 10 }}>
     {connected && state && (
@@ -493,7 +531,7 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
         <Icon name="CircleCheck" size={16} color={colors.statusSuccess} />
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text style={{ fontSize: 13, fontWeight: '600', color: colors.foreground }}>
-            {t('pairConnected', { target: state.remoteServerId || state.remoteUrl })}
+            {t('pairConnected', { target: state.remoteHostLabel || state.remoteServerId || state.remoteUrl })}
           </Text>
           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{t('pairConnectedHint')}</Text>
         </View>
@@ -502,7 +540,118 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
 
     <Panel colors={colors}>
       <View style={{ padding: 14, gap: 10 }}>
-        {!manual ? (
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+          {tabs.map((tab) => {
+            const active = method === tab.id;
+            return <Pressable
+              key={tab.id}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: active }}
+              disabled={busy}
+              onPress={() => {
+                setMethod(tab.id);
+                setUserPickedMethod(true);
+                remote.setError('');
+              }}
+              style={({ pressed }) => ({
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: active ? colors.accent : colors.border,
+                backgroundColor: active ? colors.accent : pressed ? colors.surface2 : colors.surface0,
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Text style={{ fontSize: 12, fontWeight: '500', color: active ? colors.accentForeground : colors.foreground }}>
+                {tab.label}
+              </Text>
+            </Pressable>;
+          })}
+        </View>
+
+        {method === 'paseo-host' ? (
+          <View style={{ gap: 8 }}>
+            <View style={{ gap: 2 }}>
+              <Text style={{ fontSize: 13, fontWeight: '500', color: colors.foreground }}>{t('pairHostLabel')}</Text>
+              <Text style={{ fontSize: 12, lineHeight: 16.5, color: colors.foregroundMuted }}>{t('pairHostHint')}</Text>
+            </View>
+            {!directory && !directoryFailed && (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 }}>
+                <ActivityIndicator size="small" color={colors.foregroundMuted} />
+                <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{t('sourcesLoading')}</Text>
+              </View>
+            )}
+            {directoryFailed && !directory && (
+              <Text style={{ fontSize: 12.5, color: colors.statusWarning }}>{t('sourcesUnavailable')}</Text>
+            )}
+            {directory && pairedHosts.length === 0 && (
+              <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.foregroundMuted }}>{t('pairHostEmpty')}</Text>
+            )}
+            {pairedHosts.length > 0 && (
+              <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: 'hidden', backgroundColor: colors.surface0 }}>
+                {pairedHosts.map((entry, idx) => {
+                  const selected = hostServerId === entry.serverId;
+                  const online = entry.status === 'online';
+                  const label = entry.label || entry.serverId;
+                  return <Pressable
+                    key={entry.registrationId}
+                    accessibilityRole="radio"
+                    accessibilityLabel={label}
+                    accessibilityState={{ checked: selected }}
+                    disabled={busy}
+                    onPress={() => {
+                      setHostServerId(entry.serverId);
+                      setHostLabel(label);
+                      remote.setError('');
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingHorizontal: 12,
+                      paddingVertical: compact ? 10 : 9,
+                      borderTopWidth: idx === 0 ? 0 : 1,
+                      borderTopColor: colors.border,
+                      backgroundColor: pressed ? colors.surface2 : selected ? colors.surface1 : 'transparent',
+                    })}
+                  >
+                    <View style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: 7,
+                      borderWidth: 1.5,
+                      borderColor: selected ? colors.accent : colors.foregroundMuted,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}>
+                      {selected && <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent }} />}
+                    </View>
+                    <View style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: 3.5,
+                      backgroundColor: online ? colors.statusSuccess : colors.foregroundMuted,
+                    }} />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: selected ? '600' : '400', color: colors.foreground }}>
+                        {label}
+                      </Text>
+                      {!!entry.targetDescription && (
+                        <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+                          {entry.targetDescription}
+                        </Text>
+                      )}
+                    </View>
+                    <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+                      {({ online: 'Online', offline: 'Offline', connecting: 'Connecting', error: 'Error', disabled: 'Disabled' })[entry.status]}
+                    </Text>
+                  </Pressable>;
+                })}
+              </View>
+            )}
+          </View>
+        ) : method === 'pairing' ? (
           <View style={{ gap: 6 }}>
             <Text style={{ fontSize: 13, fontWeight: '500', color: colors.foreground }}>{t('pairCodeLabel')}</Text>
             <TextInput
@@ -569,20 +718,9 @@ function PairStep({ colors, compact, hostId }: { colors: Colors; compact: boolea
         {!!error && <Text style={{ fontSize: 12, color: colors.statusWarning }}>{error}</Text>}
         {!!notice && <Text style={{ fontSize: 12, color: colors.statusSuccess }}>{notice}</Text>}
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => { setManual(m => !m); remote.setError(''); }}
-            style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
-          >
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted, textDecorationLine: 'underline' }}>
-              {manual ? t('pairCodeToggle') : t('pairManualToggle')}
-            </Text>
-          </Pressable>
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <DialogButton colors={colors} compact={compact} kind="secondary" title={t('pairTest')} disabled={busy || !canSubmit} onPress={() => void runTest()} />
-            <DialogButton colors={colors} compact={compact} kind="primary" title={t('pairConnect')} loading={busy} disabled={!canSubmit} onPress={() => void runConnect()} />
-          </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}>
+          <DialogButton colors={colors} compact={compact} kind="secondary" title={t('pairTest')} disabled={busy || !canSubmit} onPress={() => void runTest()} />
+          <DialogButton colors={colors} compact={compact} kind="primary" title={t('pairConnect')} loading={busy} disabled={!canSubmit} onPress={() => void runConnect()} />
         </View>
       </View>
     </Panel>
