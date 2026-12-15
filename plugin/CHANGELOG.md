@@ -1,3 +1,7 @@
+**December 15, 2026 · v0.3.1 — Support connecting Client Mode via paired Paseo host**
+
+- **plugin**: Support connecting Client Mode via paired Paseo host.
+
 **December 15, 2026 · v0.3.0 — Layer 1 Context Engine, Progressive ctx_* APIs, Bundled Agent Skills & Causal Chapter Topology**
 
 - **Domain-Agnostic Layer 1 Context Engine (3 Raw Sources + Smart Abstraction Boundary)**: Upgraded Session Weaver's core into a pure, domain-agnostic context foundation indexing **Agent history** (Paseo multi-host sessions/turns/chapters), **Git repositories & commits** (read-only `execFile('git')` with `GIT_OPTIONAL_LOCKS=0`), and **project files**. Unstructured text/code undergoes L0→L1→L2 abstraction and dedicated FTS5 search (`context_search_index`), while structured/binary hard data (`.sqlite`, `.db`, `.parquet`, binaries, lockfiles, and `.json`/`.jsonl`/`.csv`/`.tsv` > 64 KB) is strictly classified `metadata_only` (stream-hashed with constant memory, never fed to LLMs, and broadcast via change events for deterministic project scripts).
