@@ -19,6 +19,34 @@ export function checkStoragePath(path: string, daemonHome: string) {
   }
 }
 
+const LOCAL_CREDENTIAL_FILE = 'local-credential';
+const LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Reads Paseo daemon's `<PASEO_HOME>/local-credential` token if present so local plugin
+ * connections authenticate cleanly when a daemon password is configured.
+ */
+export function readLocalDaemonCredential(daemonHome: string): string | undefined {
+  try {
+    const token = readFileSync(join(daemonHome, LOCAL_CREDENTIAL_FILE), 'utf8').trim();
+    return LOCAL_CREDENTIAL_PATTERN.test(token) ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Auth options for connecting to the local Paseo daemon (`local-credential` first, optional `PASEO_PASSWORD` fallback). */
+export function localDaemonAuthOptions(daemonHome?: string): {
+  localCredential?: () => string | undefined;
+  password?: string;
+} {
+  const password = process.env.PASEO_PASSWORD?.trim() || undefined;
+  return {
+    ...(daemonHome ? { localCredential: () => readLocalDaemonCredential(daemonHome) } : {}),
+    ...(password ? { password } : {}),
+  };
+}
+
 export function pluginPaths(daemonHome = process.env.PASEO_HOME ?? join(homedir(), '.paseo')) {
   const serverId = z.string().regex(/^[\w-]+$/).parse(readFileSync(join(daemonHome, 'server-id'), 'utf8').trim());
   // During daemon startup the pid file exists before the listener has published its address.

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { paseoToolsCliForVersion, type PaseoToolsState } from '../shared/models.ts';
+import { localDaemonAuthOptions } from './config.ts';
 
 const DAEMON_CONFIG_TIMEOUT_MS = 4_000;
 
@@ -59,7 +60,7 @@ function unavailableState(error: unknown, daemonVersion: string | null = null): 
   };
 }
 
-async function openLocalDaemonConfigClient(daemonUrl: string): Promise<DaemonConfigClient> {
+async function openLocalDaemonConfigClient(daemonUrl: string, daemonHome?: string): Promise<DaemonConfigClient> {
   // Lazy import is required by build.mjs optionalCheckout so bundles still load if internal SDK exports change.
   const { DaemonClient } = await import('@getpaseo/client/internal/daemon-client');
   return new DaemonClient({
@@ -68,6 +69,7 @@ async function openLocalDaemonConfigClient(daemonUrl: string): Promise<DaemonCon
     clientType: 'cli',
     connectTimeoutMs: DAEMON_CONFIG_TIMEOUT_MS,
     reconnect: { enabled: false },
+    ...localDaemonAuthOptions(daemonHome),
   }) as unknown as DaemonConfigClient;
 }
 
@@ -120,6 +122,6 @@ export function createPaseoToolsController(
   };
 }
 
-export function createLocalPaseoToolsController(daemonUrl: string): PaseoToolsController {
-  return createPaseoToolsController(() => openLocalDaemonConfigClient(daemonUrl));
+export function createLocalPaseoToolsController(daemonUrl: string, daemonHome?: string): PaseoToolsController {
+  return createPaseoToolsController(() => openLocalDaemonConfigClient(daemonUrl, daemonHome));
 }

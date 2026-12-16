@@ -57,6 +57,7 @@ export type StartWorkerOptions = {
 
 export type CollectorManagerDeps = {
   daemonUrl: string;
+  daemonHome?: string;
   daemonServerId: string;
   configPath: string;
   stateRoot: string;
@@ -255,6 +256,8 @@ export class CollectorManager {
       this.deps.daemonUrl,
       this.deps.daemonServerId,
       serverId,
+      undefined,
+      this.deps.daemonHome,
     );
     const opened = await (this.deps.openSource ?? openSource)(
       this.deps.localClient,

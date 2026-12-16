@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PaseoApi, PaseoClient } from '@getpaseo/client';
+import { localDaemonAuthOptions } from './config.ts';
 import { routedReader } from './transport.ts';
 
 type FileCountReader = (cwd: string) => Promise<number | null>;
@@ -37,11 +38,23 @@ async function loadCheckoutDriver() {
 }
 
 /** Allocate a separate one-hop channel only for an actual diff. Never hand this channel to the collector. */
-export function optionalFileCounter(url: string, managingId: string, serverId: string, load = loadCheckoutDriver): FileCountReader {
+export function optionalFileCounter(
+  url: string,
+  managingId: string,
+  serverId: string,
+  load = loadCheckoutDriver,
+  daemonHome?: string,
+): FileCountReader {
   return async cwd => {
     try {
       const { DaemonClient, createHostChannelTransport } = await load();
-      const origin = new DaemonClient({ url, clientType: 'cli', clientId: randomUUID(), reconnect: { enabled: false } });
+      const origin = new DaemonClient({
+        url,
+        clientType: 'cli',
+        clientId: randomUUID(),
+        reconnect: { enabled: false },
+        ...localDaemonAuthOptions(daemonHome),
+      });
       try {
         await origin.connect();
         if (origin.getLastServerInfoMessage()?.serverId !== managingId) return null;

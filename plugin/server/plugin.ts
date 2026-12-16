@@ -19,7 +19,7 @@ import { registerBase } from './base.ts';
 import { CenterRuntime } from './center-runtime.ts';
 import { CollectorManager } from './collector-manager.ts';
 import { agentReads } from './collector/sdk.ts';
-import { pluginPaths } from './config.ts';
+import { localDaemonAuthOptions, pluginPaths } from './config.ts';
 import { createContextJumpBridge, createContextLifecycleHandlers } from './context-hooks.ts';
 import { listPaseoClaudeModels, listPaseoModels, registerModelHandlers } from './models.ts';
 import { OnboardingStore } from './onboarding.ts';
@@ -48,10 +48,12 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
   const cfg = pluginPaths();
   setPluginInstallDir(findPluginInstallDir(cfg.daemonHome));
 
+  const localAuth = localDaemonAuthOptions(cfg.daemonHome);
   const local = createPaseoClient({
     url: cfg.daemonUrl,
     clientId: 'paseo-task-manager-' + randomUUID(),
     connectTimeoutMs: DAEMON_CONNECT_TIMEOUT_MS,
+    ...(localAuth as Record<string, unknown>),
   });
 
   // Paseo supplies the Overview for registry installations. Local installations
@@ -65,6 +67,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
       clientType: 'cli',
       connectTimeoutMs: CATALOG_PROBE_TIMEOUT_MS,
       reconnect: { enabled: false },
+      ...localAuth,
     });
     try {
       await client.connect();
@@ -86,6 +89,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
 
   const paseoHost = createPaseoHostTransport({
     daemonUrl: cfg.daemonUrl,
+    daemonHome: cfg.daemonHome,
     localServerId: cfg.daemonServerId,
   });
 
@@ -93,6 +97,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
 
   const collectors = new CollectorManager({
     daemonUrl: cfg.daemonUrl,
+    daemonHome: cfg.daemonHome,
     daemonServerId: cfg.daemonServerId,
     configPath: cfg.configPath,
     stateRoot: cfg.stateRoot,
@@ -197,7 +202,7 @@ export default function contribute(server: Pick<PluginServerContext, 'registerSe
   });
   contextJumpBridge.register(bridge.server);
 
-  const paseoTools = createLocalPaseoToolsController(cfg.daemonUrl);
+  const paseoTools = createLocalPaseoToolsController(cfg.daemonUrl, cfg.daemonHome);
   registerModelHandlers(server, {
     currentCenter: () => runtime.currentCenter(),
     isRemoteMode: () => runtime.isRemoteMode,

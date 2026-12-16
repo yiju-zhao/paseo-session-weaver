@@ -10,6 +10,7 @@ import {
   remoteCenterPing, remoteCollectorEnroll, remoteCollectorIngest,
 } from '../shared/settings.ts';
 import { FatalError, RefusedError, RetryableError, type CenterClient } from './collector/client.ts';
+import { localDaemonAuthOptions } from './config.ts';
 import type {
   PaseoHostRemoteCenterSettings, RemoteCollectorEnrollResponse, RemoteCollectorOp, RemotePingResult,
 } from './remote-center.ts';
@@ -63,6 +64,7 @@ export type OpenRoutedDaemonClient = (
 
 export type PaseoHostTransportOptions = {
   daemonUrl: string;
+  daemonHome?: string;
   localServerId: string;
   openRoutedClient?: OpenRoutedDaemonClient;
   reconnectBaseMs?: number;
@@ -190,6 +192,7 @@ export function createPaseoHostTransport(options: PaseoHostTransportOptions): Pa
           clientId: 'paseo-task-manager-remote-' + randomUUID(),
           connectTimeoutMs: CONNECT_TIMEOUT_MS,
           reconnect: { enabled: true, baseDelayMs: 1_000, maxDelayMs: 10_000 },
+          ...localDaemonAuthOptions(options.daemonHome),
         });
         try {
           await client.connect();

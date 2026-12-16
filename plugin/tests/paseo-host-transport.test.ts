@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { FatalError, RefusedError, RetryableError } from '../server/collector/client.ts';
+import { localDaemonAuthOptions, readLocalDaemonCredential } from '../server/config.ts';
 import {
   createPaseoHostTransport,
   rankPluginCandidates,
@@ -139,6 +140,22 @@ describe('paseo-host remote config persistence & resolution', () => {
     expect(resolveRemoteInput({
       fallbackRemote: saved,
     })).toEqual(saved);
+  });
+
+  it('reads valid 43-char Paseo local-credential tokens and ignores missing or malformed files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sw-local-cred-'));
+    dirs.push(dir);
+    expect(readLocalDaemonCredential(dir)).toBeUndefined();
+
+    writeFileSync(join(dir, 'local-credential'), 'too-short\n', 'utf8');
+    expect(readLocalDaemonCredential(dir)).toBeUndefined();
+
+    const validToken = 'A'.repeat(43);
+    writeFileSync(join(dir, 'local-credential'), `  ${validToken}\n`, 'utf8');
+    expect(readLocalDaemonCredential(dir)).toBe(validToken);
+
+    const auth = localDaemonAuthOptions(dir);
+    expect(auth.localCredential?.()).toBe(validToken);
   });
 });
 
