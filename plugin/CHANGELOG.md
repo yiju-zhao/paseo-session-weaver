@@ -1,3 +1,7 @@
+**December 16, 2026 · v0.3.2 — Authenticate local Paseo daemon connections with local-credential**
+
+- **plugin**: Authenticate local Paseo daemon connections with local-credential.
+
 **December 15, 2026 · v0.3.1 — Support connecting Client Mode via paired Paseo host**
 
 - **plugin**: Support connecting Client Mode via paired Paseo host.
