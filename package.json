@@ -1,6 +1,6 @@
 {
   "name": "agent-pm",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "scripts": {
     "build:web": "vite build",
     "dev:web": "vite",
